@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "business-rules": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["packages/mcp-business-rules/dist/cli.js", "--knowledge-dir", "knowledge"]
+    }
+  }
+}

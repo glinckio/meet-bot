@@ -1,0 +1,54 @@
+# Glossário de termos de negócio da Demo Shop.
+# term: nome canônico; aliases: outras formas de falar; related: IDs de regras.
+- term: CD
+  aliases: [centro de distribuição, armazém]
+  definition: Centro de distribuição de onde os pedidos são separados e enviados, e para onde voltam as devoluções.
+  related: [PED-001, FRE-003]
+- term: SKU
+  aliases: [código do produto]
+  definition: "Identificador único de uma variação vendável de produto (ex.: camiseta azul tamanho M)."
+  related: [PED-003]
+- term: Reserva de estoque
+  aliases: [reserva]
+  definition: Bloqueio temporário de unidades de estoque para um pedido ainda não pago.
+  related: [PED-003, PAG-002]
+- term: Estorno
+  aliases: [reembolso, devolução do dinheiro]
+  definition: Devolução de valor pago ao cliente pelo mesmo meio de pagamento da compra, sempre que possível.
+  related: [EST-002, EST-003]
+- term: Direito de arrependimento
+  aliases: [arrependimento, desistência]
+  definition: Direito do consumidor de desistir de compra online em até 7 dias corridos da entrega (CDC art. 49).
+  related: [EST-001]
+- term: Logística reversa
+  aliases: [reversa, devolução pelos correios]
+  definition: Fluxo de postagem do produto do cliente de volta ao CD, com custo da loja.
+  related: [EST-001]
+- term: Frete econômico
+  aliases: [econômica, modalidade econômica, frete normal]
+  definition: Modalidade de entrega mais barata; é a que fica grátis pelas regras de valor e por cupom.
+  related: [FRE-001, FRE-002, CUP-003]
+- term: Frete expresso
+  aliases: [expressa, modalidade expressa]
+  definition: Modalidade mais rápida, só para capitais e regiões metropolitanas do Sul e Sudeste.
+  related: [FRE-002]
+- term: Horário de corte
+  aliases: [corte, corte das 14h]
+  definition: Pagamento confirmado até 14h em dia útil é separado em 1 dia útil; depois disso, em 2.
+  related: [FRE-002]
+- term: Volumoso
+  aliases: [produto volumoso, item grande]
+  definition: "Produto grande ou pesado (ex.: geladeira, sofá) que nunca tem frete grátis."
+  related: [FRE-001]
+- term: Promoção de/por
+  aliases: [preço promocional, produto em promoção]
+  definition: Produto com preço riscado; cupons não incidem sobre ele.
+  related: [CUP-001]
+- term: Análise manual
+  aliases: [em análise, revisão de fraude]
+  definition: Revisão humana do antifraude, por até 24 horas, para pagamentos de risco.
+  related: [PAG-002]
+- term: Extravio
+  aliases: [pacote perdido]
+  definition: Pacote perdido pela transportadora; o cliente escolhe reenvio sem custo ou estorno integral.
+  related: [FRE-003]
