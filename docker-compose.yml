@@ -1,0 +1,19 @@
+name: bot
+
+services:
+  bot:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    mem_limit: 1536m
+    cpus: 1.5
+    # No `ports:` on purpose: Caddy (s2t-edge-caddy-1) reaches us as bot:8080 via the s2t-edge network.
+    volumes:
+      - ./repos:/repos:ro
+      - ./data:/app/data
+    networks: [default, edge]
+
+networks:
+  edge:
+    external: true
+    name: s2t-edge

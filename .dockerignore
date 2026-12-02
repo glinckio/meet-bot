@@ -1,0 +1,12 @@
+**/node_modules
+**/dist
+**/coverage
+out
+data
+repos
+.git
+.env
+.env.*
+!.env.example
+*.log
+plano-meetbot.md
