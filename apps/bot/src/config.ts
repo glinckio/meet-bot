@@ -50,7 +50,14 @@ const envSchema = z.object({
   // Recall.ai (required from Phase 5 on)
   RECALL_API_KEY: optionalString,
   RECALL_REGION: z.string().default('eu-central-1'),
+  /** Workspace verification secret (whsec_...). Without it every Recall webhook is rejected. */
   RECALL_WEBHOOK_SECRET: optionalString,
+  /**
+   * Speech-to-text used by Recall. Recall's own streaming STT is low-latency only in English;
+   * for pt-BR use a third-party provider whose key is saved in the Recall dashboard.
+   */
+  RECALL_STT_PROVIDER: z.enum(['elevenlabs', 'deepgram', 'recallai']).default('elevenlabs'),
+  RECALL_STT_MODEL: optionalString,
 
   // ElevenLabs (required from Phase 4 on)
   ELEVENLABS_API_KEY: optionalString,

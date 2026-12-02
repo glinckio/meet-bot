@@ -5,7 +5,7 @@ conversa e **só responde quando é chamado pelo nome**. Responde dúvidas sobre
 (somente leitura) e sobre regras de negócio (servidor MCP próprio). A resposta curta é falada na
 call; os detalhes vão para o chat da reunião.
 
-> Status: **Fase 4** concluída (voz com ElevenLabs). Próximo: entrar no Teams via Recall.ai.
+> Status: **Fase 5** implementada (Teams via Recall.ai), aguardando o teste numa reunião real. Próximo: controles de custo e segurança.
 > Roadmap em `plano-meetbot.md`.
 
 ## Stack
@@ -22,6 +22,10 @@ apps/bot/                 servidor principal (Fastify)
   src/gate/               pré-filtro do nome (fuzzy, local) + classificador Haiku
   src/orchestrator.ts     debounce por falante → gate → fila (uma pergunta por vez) → agente
   src/voice/              TTS ElevenLabs, cache em disco, frases fixas, normalização pt-BR
+  src/recall/             cliente Recall.ai, verificação de assinatura, eventos, chat do Teams
+  src/live/               sessões ao vivo: transcrição → reunião → voz/chat
+  src/routes/             /recall/realtime, /recall/webhook, /meetings (Bearer ADMIN_TOKEN)
+  src/store.ts            SQLite (node:sqlite): reuniões e eventos, sem transcrição
   src/cli/                pnpm ask / eval:agent / simulate / say / voices
   fixtures/               roteiros de reunião para o simulador
 packages/
@@ -155,6 +159,26 @@ Texto falado → normalização pt-BR → ElevenLabs (`eleven_flash_v2_5`, `lang
 Medido (simulação da reunião de exemplo com `--audio`): 4 respostas, síntese de 0,9–1,1 s cada
 (a primeira chamada fria levou 6 s), ~40 créditos por resposta (o flash cobra ~0,2 crédito por
 caractere), frases fixas servidas do cache.
+
+## Teams (Recall.ai)
+
+Configuração passo a passo em [docs/TEAMS.md](docs/TEAMS.md).
+
+- `POST /meetings { meetingUrl, project }` manda o bot entrar (só links `https` do Teams e projetos
+  existentes em `REPOS_DIR`); `GET /meetings/:id` mostra status, fila e eventos;
+  `DELETE /meetings/:id` faz ele se despedir e sair. Tudo com `Authorization: Bearer ADMIN_TOKEN`
+  (comparação em tempo constante); sem token configurado a API fica desligada.
+- **Transcrição em pt-BR**: a de baixa latência da Recall só existe em inglês (em português ela
+  atrasa 3–10 min), então a Recall usa a ElevenLabs Scribe v2 realtime (ou Deepgram, por env).
+- **Webhooks assinados**: todo POST da Recall é verificado (HMAC `whsec_`, janela de 5 min contra
+  replay) antes de qualquer parse; sem segredo configurado, tudo é rejeitado.
+- **Transparência / LGPD**: ao entrar, o bot fixa no chat que está transcrevendo e como chamá-lo, e
+  fala uma saudação. Transcrição só em memória (3 min); no SQLite ficam status, perguntas feitas ao
+  bot e metadados das respostas. Recall com zero data retention e sem vídeo.
+- **Voz sem atropelo**: o "deixa eu ver" toca na hora; cada resposta espera o áudio anterior terminar.
+  O chat recebe o markdown convertido para o que o Teams aceita (texto, `<br>`, links), até 4096 caracteres.
+- Sem `RECALL_API_KEY`/`PUBLIC_BASE_URL`/`ANTHROPIC_API_KEY` o servidor sobe só com `/health` e
+  avisa no log o que falta.
 
 ## Deploy (VPS)
 
