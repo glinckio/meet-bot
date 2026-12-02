@@ -75,6 +75,9 @@ jobs:
           SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
           SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
         run: |
+          for v in SSH_KEY SSH_KNOWN_HOSTS SSH_HOST SSH_USER; do
+            [ -n "${!v}" ] || { echo "::error::secret DEPLOY_$v is empty or missing"; exit 1; }
+          done
           install -m 700 -d ~/.ssh
           # tr -d '\r': secrets set from Windows/PowerShell may carry CRLF, which breaks OpenSSH.
           printf '%s\n' "$SSH_KEY" | tr -d '\r' > ~/.ssh/id_deploy

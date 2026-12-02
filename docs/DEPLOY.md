@@ -103,13 +103,18 @@ gh secret set DEPLOY_SSH_USER --body "deploy"
 Get-Content -Raw $HOME\.ssh\meetbot-deploy | gh secret set DEPLOY_SSH_KEY
 ```
 
-```powershell
-ssh-keyscan -t ed25519 2.29.32.232 | gh secret set DEPLOY_SSH_KNOWN_HOSTS
+`DEPLOY_SSH_KNOWN_HOSTS`: **não use o `ssh-keyscan` do Windows** (o OpenSSH do Windows não
+negocia o KEX do OpenSSH 10 da VPS, falha com `unsupported KEX method` e grava o secret vazio).
+Use o do Git Bash:
+
+```bash
+ssh-keyscan -t ed25519 2.29.32.232 2>/dev/null | tee /dev/stderr | gh secret set DEPLOY_SSH_KNOWN_HOSTS
 ```
 
-Confira o fingerprint antes de confiar no `ssh-keyscan`: no seu PC,
+Confira o fingerprint antes de confiar no `ssh-keyscan`: no Git Bash,
 `ssh-keyscan -t ed25519 2.29.32.232 | ssh-keygen -lf -`; na VPS,
 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`. Os dois `SHA256:...` precisam ser iguais.
+Atual: `SHA256:bzGLAIcRumVcTeyNZOc0VMGJ0EnQfIA72Let8ERTcCU`.
 
 Opcional: variável `BOT_HOST` se o endereço mudar (padrão `bot.2-29-32-232.sslip.io`).
 
