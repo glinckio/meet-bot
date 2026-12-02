@@ -35,6 +35,11 @@ export interface ServiceOptions {
   botAliases: string[]
   language: string
   publicBaseUrl: string
+  /**
+   * What the bot writes in the meeting chat: nothing ("off"), only the pinned join notice
+   * ("notice"), or also answer details and queue notices ("all").
+   */
+  chatMode: ChatMode
   stt: CreateBotInput['stt']
   maxMeetingMinutes: number
   recall: RecallApi
@@ -47,6 +52,8 @@ export interface ServiceOptions {
   /** Wait for the audio to finish before the next one (ms per byte of 128 kbps mp3). */
   playbackDelay?: (mp3: Buffer) => Promise<void>
 }
+
+export type ChatMode = 'off' | 'notice' | 'all'
 
 export class ServiceError extends Error {
   override name = 'ServiceError'
@@ -104,7 +111,8 @@ export class MeetingService {
       botName: this.o.botName,
       realtimeWebhookUrl: new URL('/recall/realtime', this.o.publicBaseUrl).toString(),
       greetingMp3: greeting.audio,
-      joinChatMessage: joinNotice(this.o.botName, input.project),
+      joinChatMessage:
+        this.o.chatMode === 'off' ? undefined : joinNotice(this.o.botName, input.project),
       stt: this.o.stt,
       maxRecordingSeconds: this.o.maxMeetingMinutes * 60,
       metadata: { project: input.project },
@@ -202,7 +210,11 @@ export class MeetingService {
       answer: (q, transcript) => this.o.answer(q, transcript, row.project),
       output: {
         say: (text) => this.speak(id, (v) => v.speak(text), text),
-        chat: (md) => this.o.recall.sendChat(id, markdownToTeamsChat(md)),
+        // Answer details and "queued" notices only go to the chat in "all" mode.
+        chat: (md) =>
+          this.o.chatMode === 'all'
+            ? this.o.recall.sendChat(id, markdownToTeamsChat(md))
+            : undefined,
         ack: () => this.speak(id, (v) => v.phrase('ack'), undefined, false),
       },
       onEvent: (e) => this.record(id, e),
@@ -223,7 +235,7 @@ export class MeetingService {
     wait = true,
   ): Promise<void> {
     if (!this.o.voice) {
-      if (fallbackText) await this.o.recall.sendChat(id, fallbackText)
+      if (fallbackText && this.o.chatMode !== 'off') await this.o.recall.sendChat(id, fallbackText)
       return
     }
     const { audio } = await synth(this.o.voice)

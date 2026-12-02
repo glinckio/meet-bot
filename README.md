@@ -2,8 +2,8 @@
 
 Agente de voz que entra em reuniões do Microsoft Teams com nome próprio (ex.: "Jarvis"), escuta a
 conversa e **só responde quando é chamado pelo nome**. Responde dúvidas sobre o código de um projeto
-(somente leitura) e sobre regras de negócio (servidor MCP próprio). A resposta curta é falada na
-call; os detalhes vão para o chat da reunião.
+(somente leitura) e sobre regras de negócio (servidor MCP próprio). A resposta é falada na call;
+por padrão o bot não escreve no chat (`BOT_CHAT`).
 
 > Status: **Fase 5** implementada (Teams via Recall.ai), aguardando o teste numa reunião real. Próximo: controles de custo e segurança.
 > Roadmap em `plano-meetbot.md`.
@@ -172,11 +172,13 @@ Configuração passo a passo em [docs/TEAMS.md](docs/TEAMS.md).
   atrasa 3–10 min), então a Recall usa a ElevenLabs Scribe v2 realtime (ou Deepgram, por env).
 - **Webhooks assinados**: todo POST da Recall é verificado (HMAC `whsec_`, janela de 5 min contra
   replay) antes de qualquer parse; sem segredo configurado, tudo é rejeitado.
-- **Transparência / LGPD**: ao entrar, o bot fixa no chat que está transcrevendo e como chamá-lo, e
-  fala uma saudação. Transcrição só em memória (3 min); no SQLite ficam status, perguntas feitas ao
+- **Transparência / LGPD**: ao entrar, o bot avisa por voz que está transcrevendo a reunião e como
+  chamá-lo. Transcrição só em memória (3 min); no SQLite ficam status, perguntas feitas ao
   bot e metadados das respostas. Recall com zero data retention e sem vídeo.
 - **Voz sem atropelo**: o "deixa eu ver" toca na hora; cada resposta espera o áudio anterior terminar.
-  O chat recebe o markdown convertido para o que o Teams aceita (texto, `<br>`, links), até 4096 caracteres.
+- **Chat** (`BOT_CHAT`): `off` (padrão, só voz), `notice` (fixa também o aviso de transcrição no chat)
+  ou `all` (também os detalhes de cada resposta e os avisos de fila, com o markdown convertido para o
+  que o Teams aceita: texto, `<br>`, links, até 4096 caracteres).
 - Sem `RECALL_API_KEY`/`PUBLIC_BASE_URL`/`ANTHROPIC_API_KEY` o servidor sobe só com `/health` e
   avisa no log o que falta.
 

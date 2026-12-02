@@ -37,6 +37,7 @@ async function buildDeps(): Promise<{ deps?: ServerDeps; store?: Store; missing:
     botAliases: config.BOT_NAME_ALIASES,
     language: config.BOT_LANGUAGE,
     publicBaseUrl: config.PUBLIC_BASE_URL as string,
+    chatMode: config.BOT_CHAT,
     stt: {
       provider: config.RECALL_STT_PROVIDER,
       model: config.RECALL_STT_MODEL,

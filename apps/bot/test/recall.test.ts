@@ -177,6 +177,11 @@ describe('Recall client', () => {
     expect(body.metadata).toEqual({ project: 'demo-shop' })
   })
 
+  it('omits the chat hook when there is no join message', () => {
+    const { joinChatMessage: _, ...noChat } = input
+    expect(buildCreateBotBody(noChat)).not.toHaveProperty('chat')
+  })
+
   it('maps STT providers', () => {
     expect(sttProviderConfig({ provider: 'deepgram', languageCode: 'pt' })).toEqual({
       deepgram_streaming: { model: 'nova-3', language: 'pt' },

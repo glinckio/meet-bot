@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentResult } from '../src/agent/agent.js'
 import type { ClassifyInput, ClassifyResult } from '../src/gate/classifier.js'
-import { MeetingService, mp3Seconds, type RecallApi } from '../src/live/service.js'
+import { type ChatMode, MeetingService, mp3Seconds, type RecallApi } from '../src/live/service.js'
 import type { CreateBotInput } from '../src/recall/client.js'
 import { signRecallPayload } from '../src/recall/verify.js'
 import { checkBearer } from '../src/routes/meetings.js'
@@ -12,7 +12,7 @@ import { Voice } from '../src/voice/index.js'
 const SECRET = `whsec_${Buffer.from('another-test-secret').toString('base64')}`
 const TOKEN = 'admin-token-for-tests'
 
-function setup(opts: { voice?: boolean; addressed?: boolean } = {}) {
+function setup(opts: { voice?: boolean; addressed?: boolean; chatMode?: ChatMode } = {}) {
   const store = new Store(':memory:')
   const recall = {
     createBot: vi.fn(async (_input: CreateBotInput) => ({ id: 'bot-1', status: 'joining_call' })),
@@ -62,6 +62,7 @@ function setup(opts: { voice?: boolean; addressed?: boolean } = {}) {
     botAliases: [],
     language: 'pt-BR',
     publicBaseUrl: 'https://bot.example',
+    chatMode: opts.chatMode ?? 'all',
     stt: { provider: 'elevenlabs', languageCode: 'pt' },
     maxMeetingMinutes: 60,
     recall,
@@ -331,6 +332,54 @@ describe('Recall webhooks', () => {
     await app.inject({ method: 'POST', url: '/recall/webhook', ...signed(event('call_ended')) })
     expect(store.getMeeting('bot-1')).toMatchObject({ status: 'call_ended' })
     expect(store.getMeeting('bot-1')?.ended_at).toBeTruthy()
+  })
+})
+
+describe('chat mode', () => {
+  async function ask(mode: ChatMode) {
+    const ctx = setup({ chatMode: mode })
+    await ctx.app.inject({
+      method: 'POST',
+      url: '/meetings',
+      headers: auth,
+      payload: { meetingUrl: teamsUrl },
+    })
+    await ctx.app.inject({
+      method: 'POST',
+      url: '/recall/realtime',
+      ...signed(transcript('Jarvis, um?')),
+    })
+    await ctx.app.inject({
+      method: 'POST',
+      url: '/recall/realtime',
+      ...signed(transcript('Jarvis, dois?', 'Bruno')),
+    })
+    await vi.waitFor(() => expect(ctx.answer).toHaveBeenCalledTimes(2), { timeout: 4000 })
+    await (
+      ctx.service as unknown as { sessions: Map<string, { meeting: { idle(): Promise<void> } }> }
+    ).sessions
+      .get('bot-1')
+      ?.meeting.idle()
+    return ctx
+  }
+
+  it('off: no join notice and nothing posted, answers by voice only', async () => {
+    const { recall } = await ask('off')
+    expect(recall.createBot.mock.calls[0]?.[0].joinChatMessage).toBeUndefined()
+    expect(recall.sendChat).not.toHaveBeenCalled()
+    expect(recall.outputAudio.mock.calls.map((c) => String(c[1]))).toContain('mp3:Até um dia útil.')
+  })
+
+  it('notice: pinned join notice only', async () => {
+    const { recall } = await ask('notice')
+    expect(recall.createBot.mock.calls[0]?.[0].joinChatMessage).toMatch(/transcreve/)
+    expect(recall.sendChat).not.toHaveBeenCalled()
+  })
+
+  it('all: answer details and queue notices go to the chat', async () => {
+    const { recall } = await ask('all')
+    const sent = recall.sendChat.mock.calls.map((c) => c[1])
+    expect(sent.some((m) => m.includes('EST-002'))).toBe(true)
   })
 })
 

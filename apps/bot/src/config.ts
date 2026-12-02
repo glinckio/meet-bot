@@ -33,6 +33,8 @@ const envSchema = z.object({
   BOT_NAME_ALIASES: csv,
   BOT_LANGUAGE: z.string().default('pt-BR'),
   DEFAULT_PROJECT: z.string().default('demo-shop'),
+  /** Meeting chat: off (voice only) | notice (pinned join notice) | all (also answer details). */
+  BOT_CHAT: z.enum(['off', 'notice', 'all']).default('off'),
 
   // Anthropic (required from Phase 2 on)
   ANTHROPIC_API_KEY: optionalString,

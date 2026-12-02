@@ -1,7 +1,7 @@
 # Colocando o bot numa reunião do Teams
 
 O bot entra na reunião pela [Recall.ai](https://www.recall.ai/) como **convidado anônimo**, ouve,
-responde por voz quando chamado pelo nome e posta os detalhes no chat.
+responde por voz quando chamado pelo nome. Por padrão não escreve no chat (`BOT_CHAT=off`).
 
 ```
 Teams ──► Recall.ai (bot "Jarvis") ──► STT em tempo real (ElevenLabs Scribe) ──► POST /recall/realtime
@@ -65,8 +65,9 @@ Na subida, o log avisa o que falta (`meeting pipeline disabled: missing configur
   do Teams aceitam por padrão).
 - Por padrão o bot cai na **sala de espera (lobby)**: alguém precisa clicar em **Admitir**. Ele
   espera até 10 minutos e desiste.
-- Ao entrar, o bot posta (e fixa) um aviso no chat dizendo que transcreve a reunião e como chamá-lo,
-  e fala uma saudação curta.
+- Ao entrar, o bot fala uma saudação avisando que transcreve a reunião e como chamá-lo. Com
+  `BOT_CHAT=notice` (ou `all`) ele também fixa esse aviso no chat; `all` posta ainda os detalhes de
+  cada resposta (regra, `arquivo:linha`).
 
 ## 4. Mandar o bot entrar / sair (PowerShell)
 

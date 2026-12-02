@@ -22,8 +22,8 @@ export interface CreateBotInput {
   realtimeWebhookUrl: string
   /** Played when the bot starts recording; also required by Recall to allow output_audio later. */
   greetingMp3: Buffer
-  /** Pinned chat message sent as soon as the bot joins (transparency notice). */
-  joinChatMessage: string
+  /** Pinned chat message sent as soon as the bot joins (transparency notice). Omit for none. */
+  joinChatMessage?: string | undefined
   stt: { provider: SttProvider; model?: string | undefined; languageCode: string }
   /** Hard cap on time in the call. */
   maxRecordingSeconds: number
@@ -87,13 +87,17 @@ export function buildCreateBotBody(input: CreateBotInput): Record<string, unknow
     automatic_audio_output: {
       in_call_recording: { data: { kind: 'mp3', b64_data: input.greetingMp3.toString('base64') } },
     },
-    chat: {
-      on_bot_join: {
-        send_to: 'everyone',
-        message: input.joinChatMessage.slice(0, 4096),
-        pin: true,
-      },
-    },
+    ...(input.joinChatMessage
+      ? {
+          chat: {
+            on_bot_join: {
+              send_to: 'everyone',
+              message: input.joinChatMessage.slice(0, 4096),
+              pin: true,
+            },
+          },
+        }
+      : {}),
     automatic_leave: {
       waiting_room_timeout: 600,
       noone_joined_timeout: 300,
