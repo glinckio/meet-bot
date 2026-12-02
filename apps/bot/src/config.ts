@@ -40,6 +40,12 @@ const envSchema = z.object({
   AGENT_DEEP_MODEL: z.string().default('claude-opus-5-5'),
   GATE_MODEL: z.string().default('claude-haiku-5-5'),
   AGENT_TIMEOUT_SECONDS: intWithDefault(60),
+  AGENT_EFFORT: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).default('medium'),
+  AGENT_MAX_TURNS: intWithDefault(12),
+  AGENT_MAX_BUDGET_USD: z.preprocess(
+    (v) => (v === '' ? undefined : v),
+    z.coerce.number().positive().default(0.5),
+  ),
 
   // Recall.ai (required from Phase 5 on)
   RECALL_API_KEY: optionalString,

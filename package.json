@@ -14,7 +14,9 @@
     "test:watch": "vitest",
     "typecheck": "pnpm -r typecheck",
     "lint": "biome check .",
-    "format": "biome check --write ."
+    "format": "biome check --write .",
+    "ask": "pnpm --silent --filter bot ask",
+    "eval:agent": "pnpm --silent --filter bot eval:agent"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.9",

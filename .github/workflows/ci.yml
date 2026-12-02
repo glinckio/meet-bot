@@ -24,9 +24,10 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
+      # build first: apps/bot imports the workspace package from its dist/
+      - run: pnpm build
       - run: pnpm typecheck
       - run: pnpm test
-      - run: pnpm build
 
   docker:
     # The deploy ships this exact Dockerfile; it must keep building.
