@@ -1,0 +1,25 @@
+# Roteiro de reunião para o simulador (Fase 3).
+# Formato: "Pessoa: fala". "!" no início marca as falas que o bot DEVE responder;
+# "..." no começo do texto = continuação da fala anterior, sem pausa (o debounce junta).
+# Cobre: nome mal transcrito (jarves, jar vis), menção sem chamado (filme, terceira pessoa,
+# cumprimento), pergunta em duas falas seguidas (debounce) e pergunta implícita ("é isso mesmo?").
+Ana: Bom dia pessoal, vamos começar pela sprint de checkout.
+Bruno: Bom dia. Eu terminei a parte do cupom ontem.
+Ana: Alguém viu o filme do Homem de Ferro no fim de semana? O Jarvis do filme é muito bom.
+Carla: Vi sim, mas o Jarvis do filme fala demais.
+! Bruno: Jarvis, quantos cupons dá pra usar no mesmo pedido?
+Ana: Beleza, então é um só mesmo.
+Carla: Outra coisa, o cliente reclamou do estorno do Pix.
+! Carla: jarves, qual o prazo de estorno quando o pagamento foi no Pix?
+Bruno: Faz sentido.
+Ana: O Jarvis ontem respondeu bem aquela do frete, né?
+Bruno: Respondeu sim.
+! Ana: Jar vis, a partir de quanto o frete é grátis pro Nordeste?
+Carla: E a regra de parcelamento, alguém lembra?
+Bruno: Acho que era até dez vezes.
+! Carla: O Jarvis, confere aí pra gente se é isso mesmo
+! Carla: ... e qual o valor mínimo da parcela.
+Ana: Enquanto isso, o deploy de ontem foi tranquilo?
+Bruno: Foi, sem problema nenhum.
+Ana: Oi Jarvis.
+Bruno: Bom, acho que é isso. Valeu pessoal.

@@ -16,7 +16,8 @@
     "lint": "biome check .",
     "format": "biome check --write .",
     "ask": "pnpm --silent --filter bot ask",
-    "eval:agent": "pnpm --silent --filter bot eval:agent"
+    "eval:agent": "pnpm --silent --filter bot eval:agent",
+    "simulate": "pnpm --silent --filter bot simulate"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.9",

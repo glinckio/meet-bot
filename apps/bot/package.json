@@ -10,7 +10,8 @@
     "start": "node dist/index.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "ask": "tsx --env-file-if-exists=../../.env src/cli/ask.ts",
-    "eval:agent": "tsx --env-file-if-exists=../../.env src/cli/eval.ts"
+    "eval:agent": "tsx --env-file-if-exists=../../.env src/cli/eval.ts",
+    "simulate": "tsx --env-file-if-exists=../../.env src/cli/simulate.ts"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.334",

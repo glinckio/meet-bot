@@ -5,7 +5,7 @@ conversa e **só responde quando é chamado pelo nome**. Responde dúvidas sobre
 (somente leitura) e sobre regras de negócio (servidor MCP próprio). A resposta curta é falada na
 call; os detalhes vão para o chat da reunião.
 
-> Status: **Fase 2** concluída (agente respondendo por CLI). Próximo: gate de menção + simulador.
+> Status: **Fase 3** concluída (gate de menção + simulador de reunião). Próximo: entrar no Teams via Recall.ai.
 > Roadmap em `plano-meetbot.md`.
 
 ## Stack
@@ -18,7 +18,11 @@ apps/bot/                 servidor principal (Fastify)
   src/config.ts           env vars validadas com Zod
   src/server.ts           rotas (GET /health)
   src/agent/              Claude Agent SDK: query, prompt, hooks de segurança, saída estruturada
-  src/cli/                pnpm ask / pnpm eval:agent
+  src/transcript/         buffer da transcrição por reunião (janela de 3 min)
+  src/gate/               pré-filtro do nome (fuzzy, local) + classificador Haiku
+  src/orchestrator.ts     debounce por falante → gate → fila (uma pergunta por vez) → agente
+  src/cli/                pnpm ask / pnpm eval:agent / pnpm simulate
+  fixtures/               roteiros de reunião para o simulador
 packages/
   mcp-business-rules/     servidor MCP de regras de negócio (stdio, independente)
 knowledge/                base de regras de exemplo (e-commerce fictício)
@@ -50,6 +54,7 @@ Scripts:
 | `pnpm typecheck` | `tsc --noEmit` em todos os pacotes |
 | `pnpm ask "pergunta"` | pergunta ao agente pelo terminal (**pago**). `--deep` usa o modelo "profundo", `--json` para máquina |
 | `pnpm eval:agent` | roda as 10 perguntas de aceite e imprime a tabela abaixo (**pago**, ~US$ 0,15) |
+| `pnpm simulate fixtures/meeting-demo.txt` | reunião simulada pelo pipeline real (**pago**, ~US$ 0,07). `--gate-only` só o gate (~US$ 0,001), `--fake` grátis |
 
 ## Agente
 
@@ -101,6 +106,35 @@ Média de **US$ 0,015 e 7,4 s por pergunta**. "OK" = resposta com a regra/arquiv
 certo, fala com até 3 frases e sem código/markdown (critérios em `apps/bot/src/cli/eval.ts`), mais
 revisão manual. Na primeira rodada a fala da #7 trouxe um exemplo numérico errado (o chat estava
 certo); o prompt passou a proibir contas novas na fala e a exigir coerência com o chat.
+
+## Gate de menção
+
+Cada fala passa por:
+
+1. **Debounce** (1,5 s de silêncio da mesma pessoa; outra pessoa falando fecha na hora): junta
+   uma pergunta dita em pedaços.
+2. **Pré-filtro local**: nome sem acento, distância de edição ≤ 2, também juntando duas palavras
+   (`jarves`, `jar vis`, `Járvis`). Sem o nome → descarta **sem chamar LLM**. `BOT_NAME_ALIASES`
+   acrescenta apelidos.
+3. **Classificador** `claude-haiku-5-5` (saída estruturada, effort `low`) com as 8 falas
+   anteriores: `{ addressed, question, needs_code }`. Separa chamado de menção ("o Jarvis do
+   filme", "o Jarvis respondeu bem ontem", "oi Jarvis") e reescreve a pergunta resolvendo
+   referências ("é isso mesmo?" → "A regra permite até 10x, como o Bruno disse?"). Na dúvida,
+   recusa, ou o parse falha → fica quieto.
+4. **Fila**: uma resposta por vez, na ordem em que as perguntas foram feitas; quem entra na fila
+   recebe aviso no chat. A fala do próprio bot nunca passa pelo gate, mas fica como contexto.
+
+### Resultado medido (aceite da Fase 3)
+
+Roteiro [`apps/bot/fixtures/meeting-demo.txt`](apps/bot/fixtures/meeting-demo.txt): 20 falas, 3
+pessoas, 9 menções ao nome, 4 perguntas (5 linhas; uma é dita em duas falas).
+
+| | |
+|---|---|
+| Perguntas respondidas | 4/4, nenhuma indevida (filme ×2, terceira pessoa, "oi Jarvis" recusados) |
+| Gate | 8 chamadas ao Haiku (as outras 11 falas nem chegaram ao LLM), 1,1–2,5 s, US$ 0,0011 no total |
+| Agente | 4 respostas, 5–8 s cada, US$ 0,072; a #4 achou a divergência `Math.round` × `floor` |
+| Total por reunião simulada | **~US$ 0,07** |
 
 ## Deploy (VPS)
 

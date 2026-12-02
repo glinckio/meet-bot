@@ -1,0 +1,235 @@
+import type { AgentResult } from './agent/agent.js'
+import type { Classifier, ClassifyResult } from './gate/classifier.js'
+import { type NamePrefilter, normalizeText } from './gate/prefilter.js'
+import { TranscriptBuffer, type Utterance } from './transcript/buffer.js'
+
+export interface Question {
+  id: number
+  askedBy: string
+  /** Self-contained question, rewritten by the classifier. */
+  text: string
+  /** What was actually said (debounced segment). */
+  heard: string
+  needsCode: boolean
+  /** ms since epoch, when the speaker started the segment. */
+  at: number
+}
+
+export type MeetingEvent =
+  | { type: 'skipped'; reason: 'no-name'; speaker: string; text: string; source: Utterance[] }
+  | {
+      type: 'skipped'
+      reason: 'not-addressed'
+      speaker: string
+      text: string
+      source: Utterance[]
+      classification: ClassifyResult
+    }
+  | { type: 'question'; question: Question; source: Utterance[]; classification: ClassifyResult }
+  | { type: 'queued'; question: Question; position: number }
+  | { type: 'answering'; question: Question }
+  | { type: 'answered'; question: Question; result: AgentResult }
+  | { type: 'error'; error: unknown }
+
+export interface MeetingOutput {
+  /** Speak in the meeting (TTS). */
+  say(text: string): Promise<void> | void
+  /** Post markdown in the meeting chat. */
+  chat(markdown: string): Promise<void> | void
+}
+
+export interface MeetingDeps {
+  botName: string
+  prefilter: NamePrefilter
+  classify: Classifier
+  answer(question: Question, transcript: Utterance[]): Promise<AgentResult>
+  output: MeetingOutput
+  onEvent?: (event: MeetingEvent) => void
+  /** Silence from the same speaker before their words are considered a full utterance. */
+  debounceMs?: number
+  /** Lines of earlier context the classifier gets to resolve references. */
+  contextLines?: number
+  /** How much transcript the agent gets with each question. */
+  answerContextMs?: number
+  transcriptWindowMs?: number
+}
+
+interface Segment {
+  speaker: string
+  parts: Utterance[]
+  timer?: ReturnType<typeof setTimeout>
+}
+
+/**
+ * One meeting: transcript buffer → debounce per speaker → name pre-filter → LLM gate → queue →
+ * agent → output. Answers one question at a time; later ones wait in line (and the chat says so).
+ */
+export class Meeting {
+  readonly transcript: TranscriptBuffer
+  private readonly pending = new Map<string, Segment>()
+  private readonly queue: Question[] = []
+  private readonly inflight = new Set<Promise<void>>()
+  private readonly botKey: string
+  private busy = false
+  private nextId = 1
+  /** Gate decisions run in parallel but are applied in the order things were said. */
+  private gateChain: Promise<void> = Promise.resolve()
+
+  constructor(private readonly deps: MeetingDeps) {
+    this.transcript = new TranscriptBuffer(deps.transcriptWindowMs)
+    this.botKey = normalizeText(deps.botName)
+  }
+
+  /** Feed one finalized transcript chunk. */
+  hear(u: Utterance): void {
+    if (u.isBot || normalizeText(u.speaker) === this.botKey) {
+      // The bot's own voice: keep it as context, never gate it.
+      this.transcript.add({ ...u, isBot: true })
+      return
+    }
+    if (!u.text.trim()) return
+    this.transcript.add(u)
+
+    // Someone else started talking: whoever was talking before is done.
+    for (const speaker of [...this.pending.keys()]) {
+      if (speaker !== u.speaker) this.finalize(speaker)
+    }
+
+    let seg = this.pending.get(u.speaker)
+    if (!seg) {
+      seg = { speaker: u.speaker, parts: [] }
+      this.pending.set(u.speaker, seg)
+    }
+    seg.parts.push(u)
+    clearTimeout(seg.timer)
+    seg.timer = setTimeout(() => this.finalize(u.speaker), this.deps.debounceMs ?? 1500)
+  }
+
+  /** Close every open segment now (end of meeting, or tests). */
+  flush(): void {
+    for (const speaker of [...this.pending.keys()]) this.finalize(speaker)
+  }
+
+  /** Resolves when nothing is pending: segments gated, queue empty, answers delivered. */
+  async idle(): Promise<void> {
+    this.flush()
+    while (this.inflight.size) await Promise.all([...this.inflight])
+  }
+
+  get queueLength(): number {
+    return this.queue.length
+  }
+
+  private emit(e: MeetingEvent): void {
+    this.deps.onEvent?.(e)
+  }
+
+  private track(p: Promise<void>): void {
+    const t: Promise<void> = p
+      .catch((error: unknown) => this.emit({ type: 'error', error }))
+      .then(() => {
+        this.inflight.delete(t)
+      })
+    this.inflight.add(t)
+  }
+
+  private finalize(speaker: string): void {
+    const seg = this.pending.get(speaker)
+    if (!seg) return
+    this.pending.delete(speaker)
+    clearTimeout(seg.timer)
+    const decided = this.gate(seg)
+    const previous = this.gateChain
+    const ordered = (async () => {
+      const apply = await decided
+      await previous
+      await apply?.()
+    })()
+    // A failed segment must not block the ones after it (its error is reported by track()).
+    this.gateChain = ordered.catch(() => {})
+    this.track(ordered)
+  }
+
+  /** Classifies a segment; resolves to the step that acts on the decision (run in order). */
+  private async gate(seg: Segment): Promise<(() => Promise<void>) | undefined> {
+    const first = seg.parts[0]
+    if (!first) return
+    const text = seg.parts.map((p) => p.text).join(' ')
+    const base = { speaker: seg.speaker, text, source: seg.parts }
+
+    // Cheap local check first: no name, no LLM call.
+    if (!this.deps.prefilter.match(text).matched) {
+      this.emit({ type: 'skipped', reason: 'no-name', ...base })
+      return
+    }
+
+    // Context is taken now, before anything said later can leak in.
+    const context = this.transcript.last(this.deps.contextLines ?? 8, first.timestamp)
+    const classification = await this.deps.classify({ speaker: seg.speaker, text, context })
+    const questionText = classification.question.trim()
+    if (!classification.addressed || !questionText) {
+      this.emit({ type: 'skipped', reason: 'not-addressed', ...base, classification })
+      return
+    }
+
+    return async () => {
+      const question: Question = {
+        id: this.nextId++,
+        askedBy: seg.speaker,
+        text: questionText,
+        heard: text,
+        needsCode: classification.needs_code,
+        at: first.timestamp,
+      }
+      this.emit({ type: 'question', question, source: seg.parts, classification })
+      await this.enqueue(question)
+    }
+  }
+
+  private async enqueue(question: Question): Promise<void> {
+    this.queue.push(question)
+    if (this.busy) {
+      this.emit({ type: 'queued', question, position: this.queue.length })
+      await this.deps.output.chat(
+        `Anotei a pergunta de ${question.askedBy}. Respondo assim que terminar a anterior.`,
+      )
+      return
+    }
+    this.track(this.pump())
+  }
+
+  private async pump(): Promise<void> {
+    this.busy = true
+    try {
+      for (let q = this.queue.shift(); q; q = this.queue.shift()) {
+        await this.handle(q)
+      }
+    } finally {
+      this.busy = false
+    }
+  }
+
+  private async handle(question: Question): Promise<void> {
+    this.emit({ type: 'answering', question })
+    const context = this.transcript.recent(this.deps.answerContextMs ?? 2 * 60_000)
+    let result: AgentResult
+    try {
+      result = await this.deps.answer(question, context)
+    } catch (error) {
+      // The agent should never throw, but one bad question must not stall the queue.
+      this.emit({ type: 'error', error })
+      return
+    }
+    this.emit({ type: 'answered', question, result })
+
+    const { spoken, chat } = result.answer
+    await this.deps.output.say(spoken)
+    this.transcript.add({
+      speaker: this.deps.botName,
+      text: spoken,
+      timestamp: Date.now(),
+      isBot: true,
+    })
+    if (chat) await this.deps.output.chat(`**${question.askedBy}:** ${question.text}\n\n${chat}`)
+  }
+}
