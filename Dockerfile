@@ -29,6 +29,10 @@ RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
 
 # ---------- runtime ----------
 FROM node:${NODE_VERSION}-bookworm-slim AS runtime
+# app=meetbot lets infra/deploy.sh prune only this project's images on the shared VPS.
+LABEL app=meetbot \
+      org.opencontainers.image.title=meetbot \
+      org.opencontainers.image.description="Voice agent for Microsoft Teams meetings"
 ENV NODE_ENV=production \
     PORT=8080
 WORKDIR /app

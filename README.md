@@ -46,49 +46,17 @@ Scripts:
 
 ## Deploy (VPS)
 
-Premissas já preparadas na VPS: Caddy `s2t-edge-caddy-1` dono das portas 80/443, carregando
-`/srv/edge-sites/*.caddy`; `/srv/edge-sites/bot.caddy` já aponta
-`bot.2-29-32-232.sslip.io → bot:8080`; rede Docker externa `s2t-edge`.
+CI/CD igual ao do S2T: push na `main` → CI → imagem no GHCR → GitHub entra na VPS por SSH e roda
+`infra/deploy.sh <tag>` em `/srv/bot` → smoke test em `https://bot.2-29-32-232.sslip.io/health`.
+Rollback = re-run de um Deploy antigo. Configuração inicial e detalhes: [docs/DEPLOY.md](docs/DEPLOY.md).
 
-Regras: não tocar em nada do S2T (`/srv/s2t/**`, containers `s2t-*`); o compose **não publica
-portas**; serviço se chama `bot` e escuta 8080; container limitado a 1,5 CPU / 1536 MB.
-
-1. Clonar em `/srv/bot`:
-   ```bash
-   sudo mkdir -p /srv/bot && sudo chown "$USER" /srv/bot
-   git clone <url-do-repo> /srv/bot && cd /srv/bot
-   ```
-2. Segredos (fora do git):
-   ```bash
-   cp .env.example .env && chmod 600 .env
-   # editar .env
-   ```
-3. Diretórios montados (o container roda como uid 1000, usuário `node`):
-   ```bash
-   mkdir -p repos data && sudo chown 1000:1000 data
-   ```
-4. Subir:
-   ```bash
-   docker compose up -d --build
-   docker compose ps          # deve ficar "healthy"
-   docker compose logs -f bot
-   ```
-5. Caddy (só se `bot.caddy` mudar). **Sempre validar antes de recarregar**: um `.caddy` inválido
-   derruba também o deploy do S2T. Confirme o caminho do Caddyfile dentro do container antes
-   (`docker exec s2t-edge-caddy-1 ls /etc/caddy`):
-   ```bash
-   docker exec s2t-edge-caddy-1 caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
-   docker exec s2t-edge-caddy-1 caddy reload   --config /etc/caddy/Caddyfile --adapter caddyfile
-   ```
-6. Verificar:
-   ```bash
-   curl -i https://bot.2-29-32-232.sslip.io/health   # 200 {"ok":true}
-   ```
-
-Atualizar: `git pull && docker compose up -d --build`.
+Regras: não tocar em nada do S2T (`/srv/s2t/**`, containers `s2t-*`, Caddy); o compose **não
+publica portas**; serviço `bot` na porta 8080, alcançado pelo Caddy via rede `s2t-edge`; container
+limitado a 1,5 CPU / 1536 MB.
 
 ## Segurança (até aqui)
 
 - Imagem multi-stage, só dependências de produção, roda como usuário não-root (`node`, uid 1000).
 - Sem portas publicadas; acesso só via Caddy (TLS automático).
 - Repositórios montados `:ro`. Segredos só em `.env` (fora do git e da imagem).
+- Deploy com chave SSH exclusiva e host key fixada; token do GHCR só durante o deploy.

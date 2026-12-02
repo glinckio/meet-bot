@@ -2,6 +2,9 @@ name: bot
 
 services:
   bot:
+    # Server: prebuilt image from GHCR (infra/deploy.sh sets IMAGE_REGISTRY / IMAGE_TAG).
+    # Local: `docker compose up --build` builds it from the Dockerfile.
+    image: ${IMAGE_REGISTRY:-ghcr.io/glinckio}/meetbot:${IMAGE_TAG:-dev}
     build: .
     restart: unless-stopped
     env_file: .env
