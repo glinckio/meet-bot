@@ -1,4 +1,4 @@
-import type { AgentResult } from './agent/agent.js'
+import { type AgentResult, FALLBACK } from './agent/agent.js'
 import type { Classifier, ClassifyResult } from './gate/classifier.js'
 import { type NamePrefilter, normalizeText } from './gate/prefilter.js'
 import { TranscriptBuffer, type Utterance } from './transcript/buffer.js'
@@ -36,6 +36,11 @@ export interface MeetingOutput {
   say(text: string): Promise<void> | void
   /** Post markdown in the meeting chat. */
   chat(markdown: string): Promise<void> | void
+  /**
+   * Short pre-recorded "let me check" played as soon as the agent starts, so the room knows it
+   * was heard. Not awaited: it must never delay the answer.
+   */
+  ack?(question: Question): Promise<void> | void
 }
 
 export interface MeetingDeps {
@@ -211,6 +216,11 @@ export class Meeting {
 
   private async handle(question: Question): Promise<void> {
     this.emit({ type: 'answering', question })
+    if (this.deps.output.ack) {
+      Promise.resolve()
+        .then(() => this.deps.output.ack?.(question))
+        .catch((error: unknown) => this.emit({ type: 'error', error }))
+    }
     const context = this.transcript.recent(this.deps.answerContextMs ?? 2 * 60_000)
     let result: AgentResult
     try {
@@ -218,6 +228,7 @@ export class Meeting {
     } catch (error) {
       // The agent should never throw, but one bad question must not stall the queue.
       this.emit({ type: 'error', error })
+      await this.deps.output.say(FALLBACK.error)
       return
     }
     this.emit({ type: 'answered', question, result })

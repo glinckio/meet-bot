@@ -55,7 +55,11 @@ const envSchema = z.object({
   // ElevenLabs (required from Phase 4 on)
   ELEVENLABS_API_KEY: optionalString,
   ELEVENLABS_VOICE_ID: optionalString,
-  ELEVENLABS_MODEL_ID: optionalString,
+  ELEVENLABS_MODEL_ID: z.preprocess(
+    (v) => (v === '' ? undefined : v),
+    z.string().default('eleven_flash_v2_5'),
+  ),
+  TTS_TIMEOUT_SECONDS: intWithDefault(15),
 
   // Limits
   MAX_MEETING_MINUTES: intWithDefault(60),

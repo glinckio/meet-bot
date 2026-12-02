@@ -5,7 +5,7 @@ conversa e **só responde quando é chamado pelo nome**. Responde dúvidas sobre
 (somente leitura) e sobre regras de negócio (servidor MCP próprio). A resposta curta é falada na
 call; os detalhes vão para o chat da reunião.
 
-> Status: **Fase 3** concluída (gate de menção + simulador de reunião). Próximo: entrar no Teams via Recall.ai.
+> Status: **Fase 4** concluída (voz com ElevenLabs). Próximo: entrar no Teams via Recall.ai.
 > Roadmap em `plano-meetbot.md`.
 
 ## Stack
@@ -21,7 +21,8 @@ apps/bot/                 servidor principal (Fastify)
   src/transcript/         buffer da transcrição por reunião (janela de 3 min)
   src/gate/               pré-filtro do nome (fuzzy, local) + classificador Haiku
   src/orchestrator.ts     debounce por falante → gate → fila (uma pergunta por vez) → agente
-  src/cli/                pnpm ask / pnpm eval:agent / pnpm simulate
+  src/voice/              TTS ElevenLabs, cache em disco, frases fixas, normalização pt-BR
+  src/cli/                pnpm ask / eval:agent / simulate / say / voices
   fixtures/               roteiros de reunião para o simulador
 packages/
   mcp-business-rules/     servidor MCP de regras de negócio (stdio, independente)
@@ -54,7 +55,9 @@ Scripts:
 | `pnpm typecheck` | `tsc --noEmit` em todos os pacotes |
 | `pnpm ask "pergunta"` | pergunta ao agente pelo terminal (**pago**). `--deep` usa o modelo "profundo", `--json` para máquina |
 | `pnpm eval:agent` | roda as 10 perguntas de aceite e imprime a tabela abaixo (**pago**, ~US$ 0,15) |
-| `pnpm simulate fixtures/meeting-demo.txt` | reunião simulada pelo pipeline real (**pago**, ~US$ 0,07). `--gate-only` só o gate (~US$ 0,001), `--fake` grátis |
+| `pnpm simulate fixtures/meeting-demo.txt` | reunião simulada pelo pipeline real (**pago**, ~US$ 0,07). `--gate-only` só o gate (~US$ 0,001), `--fake` grátis, `--audio` gera os mp3 |
+| `pnpm say "texto"` | fala um texto em `apps/bot/out/` (**pago**, créditos ElevenLabs). `--dry` só mostra o texto normalizado, `--phrases` gera as frases fixas |
+| `pnpm voices` | lista as vozes da conta com prévia (grátis). `--library` busca vozes pt-BR na biblioteca |
 
 ## Agente
 
@@ -135,6 +138,23 @@ pessoas, 9 menções ao nome, 4 perguntas (5 linhas; uma é dita em duas falas).
 | Gate | 8 chamadas ao Haiku (as outras 11 falas nem chegaram ao LLM), 1,1–2,5 s, US$ 0,0011 no total |
 | Agente | 4 respostas, 5–8 s cada, US$ 0,072; a #4 achou a divergência `Math.round` × `floor` |
 | Total por reunião simulada | **~US$ 0,07** |
+
+## Voz
+
+Texto falado → normalização pt-BR → ElevenLabs (`eleven_flash_v2_5`, `language_code: pt`) → mp3.
+
+- **Normalização** (rede de segurança, o agente já escreve "como se fala"): remove markdown,
+  caminhos e URLs; `R$ 1.299,90` → "mil duzentos e noventa e nove reais e noventa centavos",
+  `10x` → "dez vezes", `5%`, `14h30`, números com gênero ("duas parcelas") e siglas (CPF, SKU).
+- **Cache em disco** (`DATA_DIR/tts-cache`, chave = voz + modelo + texto): saudação (com o aviso de
+  que o bot transcreve a reunião), "Boa, deixa eu ver.", erro e despedida são pagos uma vez.
+- **Ack**: o "deixa eu ver" toca assim que o agente começa, sem atrasar a resposta.
+- **Trocar a voz**: `pnpm voices` / `pnpm voices --library`, ouça a prévia e mude
+  `ELEVENLABS_VOICE_ID` no `.env`. `ELEVENLABS_MODEL_ID=eleven_v4_turbo` é mais expressivo e mais caro.
+
+Medido (simulação da reunião de exemplo com `--audio`): 4 respostas, síntese de 0,9–1,1 s cada
+(a primeira chamada fria levou 6 s), ~40 créditos por resposta (o flash cobra ~0,2 crédito por
+caractere), frases fixas servidas do cache.
 
 ## Deploy (VPS)
 

@@ -5,13 +5,14 @@
  *   pnpm simulate fixtures/meeting-demo.txt            # PAID: Haiku gate + agent
  *   pnpm simulate --gate-only fixtures/meeting-demo.txt  # PAID (cents): Haiku gate, fake answers
  *   pnpm simulate --fake fixtures/meeting-demo.txt       # free: heuristic gate, fake answers
+ *   add --audio to also synthesize what the bot says (ElevenLabs) into out/sim-<time>/
  *
  * Script formats:
  *   .txt   one "Speaker: text" per line; "#" comments; a leading "!" marks lines the bot SHOULD answer
  *   .jsonl {"speaker": "...", "text": "...", "expect": true?, "pauseMs": 0?} per line
  */
-import { readFile } from 'node:fs/promises'
-import { extname, resolve } from 'node:path'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { extname, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { type AgentResult, askAgent } from '../agent/agent.js'
 import { loadKnowledge } from '../agent/rulesServer.js'
@@ -20,6 +21,7 @@ import { type Classifier, createHaikuClassifier } from '../gate/classifier.js'
 import { NamePrefilter } from '../gate/prefilter.js'
 import { Meeting, type MeetingEvent, type Question } from '../orchestrator.js'
 import type { Utterance } from '../transcript/buffer.js'
+import { createVoice, type Spoken } from '../voice/index.js'
 
 interface ScriptLine {
   speaker: string
@@ -105,13 +107,14 @@ const { values, positionals } = parseArgs({
     project: { type: 'string', short: 'p' },
     debounce: { type: 'string' },
     verbose: { type: 'boolean', short: 'v' },
+    audio: { type: 'boolean' },
   },
 })
 
 const file = positionals[0]
 if (!file) {
   process.stderr.write(
-    'Usage: pnpm simulate [--fake | --gate-only] [-p projeto] roteiro.txt|.jsonl\n',
+    'Usage: pnpm simulate [--fake | --gate-only] [--audio] [-p projeto] roteiro.txt|.jsonl\n',
   )
   process.exit(2)
 }
@@ -122,6 +125,34 @@ const gateOnly = values['gate-only'] ?? false
 if (!fake && !config.ANTHROPIC_API_KEY) {
   process.stderr.write('ANTHROPIC_API_KEY is not set (or use --fake)\n')
   process.exit(2)
+}
+
+const voice = values.audio ? createVoice(config, resolve(config.DATA_DIR, 'tts-cache')) : undefined
+if (values.audio && !voice) {
+  process.stderr.write('--audio needs ELEVENLABS_API_KEY and ELEVENLABS_VOICE_ID in .env\n')
+  process.exit(2)
+}
+const audioDir = resolve(
+  'out',
+  `sim-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}`,
+)
+let audioSeq = 0
+let ttsChars = 0
+let ttsCalls = 0
+const ttsLatencies: number[] = []
+
+async function saveAudio(label: string, spoken: Spoken): Promise<void> {
+  if (!spoken.cached) {
+    ttsChars += spoken.characters
+    ttsCalls++
+    ttsLatencies.push(spoken.latencyMs)
+  }
+  await mkdir(audioDir, { recursive: true })
+  const name = `${String(++audioSeq).padStart(2, '0')}-${label}.mp3`
+  await writeFile(join(audioDir, name), spoken.audio)
+  log(
+    `🔊 ${name} · ${(spoken.audio.length / 1024).toFixed(0)} KB · ${spoken.cached ? 'cache' : `${spoken.latencyMs} ms, ${spoken.characters} créditos`}`,
+  )
 }
 
 const script = parseScript(
@@ -209,7 +240,17 @@ const meeting = new Meeting({
         )
       : fakeAnswer(q),
   output: {
-    say: (text) => log(`🗣  ${config.BOT_NAME}: ${text}`),
+    say: async (text) => {
+      log(`🗣  ${config.BOT_NAME}: ${text}`)
+      if (voice) {
+        const spoken = await voice.speak(text)
+        if (spoken.text !== text) log(`   (TTS) ${spoken.text}`)
+        await saveAudio('resposta', spoken)
+      }
+    },
+    ack: voice
+      ? async () => saveAudio('ack', await voice.phrase('ack'))
+      : () => log(`🗣  ${config.BOT_NAME}: (ack) Boa, deixa eu ver.`),
     chat: (md) => log(`💬 chat:\n${md.replace(/^/gm, '          ')}`),
   },
   onEvent,
@@ -219,6 +260,7 @@ const meeting = new Meeting({
 log(
   `roteiro ${file}: ${script.length} falas · modo ${fake ? 'fake (grátis)' : gateOnly ? 'gate-only' : 'completo'} · projeto ${project}`,
 )
+if (voice) await saveAudio('saudacao', await voice.phrase('greeting'))
 let prev: ScriptLine | undefined
 for (const line of script) {
   // A new line from the same speaker is a new utterance: pause long enough to close the
@@ -232,6 +274,7 @@ for (const line of script) {
   meeting.hear(u)
 }
 await meeting.idle()
+if (voice) await saveAudio('despedida', await voice.phrase('farewell'))
 
 // Score per line. Every line of a segment that became a question counts as answered, so mark
 // every line of an expected multi-line question with "!".
@@ -244,6 +287,13 @@ process.stdout.write(
   `\n— resultado: ${ok ? 'OK' : 'FALHOU'} · esperadas ${expected.size}` +
     ` · perdidas ${missed.join(', ') || '0'} · indevidas ${extra.join(', ') || '0'}\n` +
     `— custo: gate US$ ${gateCost.toFixed(4)} (${gateCalls} chamadas) · agente US$ ${agentCost.toFixed(4)}` +
-    ` · total US$ ${(gateCost + agentCost).toFixed(4)} · ${((Date.now() - t0) / 1000).toFixed(1)}s\n`,
+    ` · total US$ ${(gateCost + agentCost).toFixed(4)} · ${((Date.now() - t0) / 1000).toFixed(1)}s\n` +
+    (voice
+      ? `— voz: ${ttsCalls} sínteses, ${ttsChars} créditos ElevenLabs` +
+        (ttsLatencies.length
+          ? `, latência ${Math.min(...ttsLatencies)}–${Math.max(...ttsLatencies)} ms`
+          : '') +
+        ` · mp3 em ${audioDir}\n`
+      : ''),
 )
 process.exit(ok ? 0 : 1)

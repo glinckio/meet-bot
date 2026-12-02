@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { AgentResult } from '../src/agent/agent.js'
+import { type AgentResult, FALLBACK } from '../src/agent/agent.js'
 import type { ClassifyInput, ClassifyResult } from '../src/gate/classifier.js'
 import { NamePrefilter } from '../src/gate/prefilter.js'
 import { Meeting, type MeetingEvent, type Question } from '../src/orchestrator.js'
@@ -165,6 +165,23 @@ describe('Meeting', () => {
     meeting.hear({ speaker: 'Bruno', text: 'Jarvis, dois?', timestamp: at(2) })
     await meeting.idle()
     expect(events.some((e) => e.type === 'error')).toBe(true)
-    expect(said).toEqual(['R2'])
+    expect(said).toEqual([FALLBACK.error, 'R2'])
+  })
+
+  it('plays the ack when the agent starts, without waiting for it', async () => {
+    const order: string[] = []
+    const { meeting } = setup()
+    const m = meeting as unknown as { deps: { output: Record<string, unknown> } }
+    m.deps.output.ack = () =>
+      new Promise<void>((r) =>
+        setTimeout(() => {
+          order.push('ack')
+          r()
+        }, 10_000),
+      )
+    m.deps.output.say = (t: string) => void order.push(t)
+    meeting.hear({ speaker: 'Ana', text: 'Jarvis, um?', timestamp: at(1) })
+    await meeting.idle()
+    expect(order).toEqual(['R1'])
   })
 })

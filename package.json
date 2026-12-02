@@ -17,7 +17,9 @@
     "format": "biome check --write .",
     "ask": "pnpm --silent --filter bot ask",
     "eval:agent": "pnpm --silent --filter bot eval:agent",
-    "simulate": "pnpm --silent --filter bot simulate"
+    "simulate": "pnpm --silent --filter bot simulate",
+    "say": "pnpm --silent --filter bot say",
+    "voices": "pnpm --silent --filter bot voices"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.9",
