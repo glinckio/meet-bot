@@ -21,7 +21,8 @@ O deploy **não toca** no S2T, no Caddy nem em `/srv/edge-sites`. Também nunca 
 
 ## Configuração inicial (uma vez)
 
-Comandos de Windows em PowerShell; comandos da VPS em bash.
+Comandos de Windows em **PowerShell** (não no cmd: lá `$HOME` não existe, use `%USERPROFILE%`);
+comandos da VPS em bash.
 
 ### 1. Repositório no GitHub
 
