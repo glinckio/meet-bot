@@ -135,8 +135,8 @@ describe('prompts and schema', () => {
         },
       ],
     })
-    expect(p).toContain('[12:00:05] João: o estorno do pix demora')
-    expect(p).toContain('Pergunta de Ana: qual o prazo?')
+    expect(p).toContain('<transcricao>\n[12:00:05] João: o estorno do pix demora\n</transcricao>')
+    expect(p).toContain('Pergunta de Ana:\n<pergunta>\nqual o prazo?\n</pergunta>')
   })
 
   it('answer schema: chat optional, sources required', () => {

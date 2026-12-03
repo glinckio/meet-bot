@@ -133,7 +133,8 @@ describe('agent helpers', () => {
     })
     expect(prompt).toContain('estão TODAS no fim deste prompt')
     expect(prompt).toContain('chat: omita')
-    expect(prompt.endsWith('pagamento instantâneo')).toBe(true)
+    // Rules are the last thing in the prompt, inside their untrusted-data block.
+    expect(prompt.endsWith('pagamento instantâneo\n</regras>')).toBe(true)
   })
 })
 

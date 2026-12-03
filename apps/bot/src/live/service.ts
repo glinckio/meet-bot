@@ -1,20 +1,28 @@
+import { AnthropicError } from '@anthropic-ai/sdk'
 import type { AgentResult } from '../agent/agent.js'
 import type { Classifier } from '../gate/classifier.js'
 import { NamePrefilter } from '../gate/prefilter.js'
+import { metrics } from '../metrics.js'
 import { type AnswerHooks, Meeting, type MeetingEvent, type Question } from '../orchestrator.js'
 import { markdownToTeamsChat } from '../recall/chat.js'
 import type { CreateBotInput, RecallBot } from '../recall/client.js'
+import { RecallError } from '../recall/client.js'
 import {
   ENDED_STATUSES,
   type StatusEvent,
+  segmentKey,
+  sourceTime,
   statusCode,
   type TranscriptEvent,
   wordsToText,
 } from '../recall/events.js'
+import { safeErrorMessage } from '../redact.js'
 import type { MeetingRow, Store } from '../store.js'
 import type { Utterance } from '../transcript/buffer.js'
 import { type Voice, WaitNarrator } from '../voice/index.js'
+import { TtsError } from '../voice/tts.js'
 import { AudioQueue } from './audioQueue.js'
+import type { UsageLimits } from './limits.js'
 
 /** The slice of RecallClient the service uses (fakeable in tests). */
 export interface RecallApi {
@@ -61,7 +69,19 @@ export interface ServiceOptions {
   slowFillerMs?: number
   debounceMs?: number
   questionDebounceMs?: number
+  /** Per-meeting question cap and monthly budget. Absent: no limits (tests, CLIs). */
+  limits?: UsageLimits
+  /**
+   * A segment said longer ago than this (source time) when it arrives is kept as context but
+   * not treated as a question: answering a minutes-old question would confuse the room.
+   */
+  staleAfterMs?: number
 }
+
+/** Delivered later than this after being said: context only. */
+export const DEFAULT_STALE_AFTER_MS = 2 * 60_000
+/** Recent segment identities kept per meeting to drop re-sent duplicates. */
+const SEEN_SEGMENTS = 500
 
 export type ChatMode = 'off' | 'notice' | 'all'
 
@@ -87,6 +107,8 @@ interface Session {
   audio: AudioQueue
   /** Silence fillers of the question being answered. */
   narrators: Map<number, WaitNarrator>
+  /** Identities of recent segments (insertion-ordered), to drop duplicates. */
+  seen: Set<string>
 }
 
 interface Timing {
@@ -149,6 +171,15 @@ export function joinNotice(botName: string, project: string): string {
   )
 }
 
+/** Coarse origin of a pipeline error, for logs and metrics. */
+export function errorStage(err: unknown): 'tts' | 'recall' | 'gate' | 'pipeline' {
+  if (err instanceof TtsError) return 'tts'
+  if (err instanceof RecallError) return 'recall'
+  // Anthropic SDK errors: the classifier is the only direct Messages API caller here.
+  if (err instanceof AnthropicError) return 'gate'
+  return 'pipeline'
+}
+
 /** Live meetings: Recall bot ↔ transcript ↔ Meeting pipeline ↔ voice/chat. */
 export class MeetingService {
   private readonly sessions = new Map<string, Session>()
@@ -165,10 +196,21 @@ export class MeetingService {
     return this.sessions.size
   }
 
+  /** Ids of meetings with a live pipeline in this process (never purged by retention). */
+  activeIds(): string[] {
+    return [...this.sessions.keys()]
+  }
+
   async start(input: { meetingUrl: string; project: string }): Promise<MeetingRow> {
     if (!this.o.voice) throw new ServiceError('voice (ElevenLabs) is not configured', 503)
     if (!this.o.projectExists(input.project)) {
       throw new ServiceError(`unknown project "${input.project}"`, 400)
+    }
+    // No point joining a call only to refuse every question.
+    if (this.o.limits?.budgetExhausted()) {
+      metrics.inc('limit_exhausted_total', { reason: 'budget', at: 'start' })
+      this.o.log.warn({}, 'monthly budget exhausted: bot not started')
+      throw new ServiceError('monthly budget exhausted (MONTHLY_BUDGET_USD)', 429)
     }
     const greeting = await this.o.voice.phrase('greeting')
     // Fillers must be instant when needed: make sure they are cached (paid once, ever).
@@ -189,13 +231,24 @@ export class MeetingService {
       maxRecordingSeconds: this.o.maxMeetingMinutes * 60,
       metadata: { project: input.project },
     })
-    this.o.store.createMeeting({
-      id: bot.id,
-      meetingUrl: input.meetingUrl,
-      project: input.project,
-      status: bot.status ?? 'requested',
-    })
-    this.o.store.addEvent(bot.id, 'created', { project: input.project })
+    try {
+      this.o.store.createMeeting({
+        id: bot.id,
+        meetingUrl: input.meetingUrl,
+        project: input.project,
+        status: bot.status ?? 'requested',
+      })
+      this.o.store.addEvent(bot.id, 'created', { project: input.project })
+    } catch (err) {
+      // Without its row the bot's webhooks would all be ignored: take it out of the call.
+      metrics.inc('errors_total', { stage: 'store' })
+      this.o.log.error(
+        { botId: bot.id, error: safeErrorMessage(err) },
+        'could not record meeting; removing bot',
+      )
+      await this.o.recall.leaveCall(bot.id).catch(() => {})
+      throw new ServiceError('could not record the meeting', 500)
+    }
     this.ensureSession(bot.id)
     this.o.log.info({ botId: bot.id, project: input.project }, 'bot requested')
     return this.o.store.getMeeting(bot.id) as MeetingRow
@@ -235,9 +288,11 @@ export class MeetingService {
 
   /** transcript.data from Recall (already signature-verified). */
   onTranscript(evt: TranscriptEvent): void {
+    const started = performance.now()
     const botId = evt.data.bot.id
     const session = this.ensureSession(botId)
     if (!session) {
+      metrics.inc('transcript_ignored_total', { reason: 'no-session' })
       this.o.log.warn({ botId }, 'transcript for unknown or ended meeting; ignored')
       return
     }
@@ -245,42 +300,106 @@ export class MeetingService {
     const words = evt.data.data.words
     const text = wordsToText(words)
     if (!text) return
+
+    // The same segment re-sent under a new delivery id (provider/Recall retry): drop it.
+    const key = segmentKey(evt)
+    if (key !== undefined) {
+      if (session.seen.has(key)) {
+        metrics.inc('transcript_duplicate_total')
+        this.o.log.info({ botId }, 'duplicate transcript segment ignored')
+        return
+      }
+      session.seen.add(key)
+      if (session.seen.size > SEEN_SEGMENTS) {
+        session.seen.delete(session.seen.values().next().value as string)
+      }
+    }
+
     const now = Date.now()
+    const endAt = sourceTime(words.at(-1)?.end_timestamp, session.recordingStartedAt)
+    const startAt = sourceTime(words[0]?.start_timestamp, session.recordingStartedAt) ?? endAt
+    const sttLagMs = endAt !== undefined ? Math.max(0, now - endAt) : undefined
+    // Order by when it was said (clamped: a skewed clock must not put speech in the future).
+    const timestamp = startAt !== undefined ? Math.min(startAt, now) : now
+    // Only judged on our own clock (recording offset): with Recall's absolute time alone, a
+    // clock skew could make every segment look late and silence the bot.
     const endRel = words.at(-1)?.end_timestamp?.relative
-    const sttLagMs =
-      session.recordingStartedAt !== undefined && typeof endRel === 'number'
-        ? Math.max(0, now - (session.recordingStartedAt + endRel * 1000))
-        : undefined
-    const utterance = { speaker: p.name?.trim() || `Participante ${p.id}`, text, timestamp: now }
+    const stale =
+      session.recordingStartedAt !== undefined &&
+      typeof endRel === 'number' &&
+      now - (session.recordingStartedAt + endRel * 1000) >
+        (this.o.staleAfterMs ?? DEFAULT_STALE_AFTER_MS)
+    const utterance: Utterance = {
+      speaker: p.name?.trim() || `Participante ${p.id}`,
+      text,
+      timestamp,
+      receivedAt: now,
+      ...(stale ? { contextOnly: true } : {}),
+    }
     if (sttLagMs !== undefined) this.sttLag.set(utterance, sttLagMs)
-    // Content stays out of the logs: who, how much, and whether the name was heard.
+    if (stale) metrics.inc('transcript_stale_total')
+    metrics.inc('transcript_segments_total')
+    if (sttLagMs !== undefined) metrics.observe('transcript_stt_lag_ms', sttLagMs)
+    // Content and names stay out of the logs: how much, and whether the name was heard.
     this.o.log.info(
       {
         botId,
-        speaker: utterance.speaker,
         words: words.length,
         name: this.prefilter.match(text).matched,
         sttLagMs,
+        ...(stale ? { stale: true } : {}),
       },
       'heard',
     )
     session.meeting.hear(utterance)
+    metrics.observe('transcript_processing_ms', performance.now() - started)
   }
 
   /** bot.* status webhook (already signature-verified). */
   onStatus(evt: StatusEvent): void {
     const id = evt.data.bot.id
     const code = statusCode(evt)
-    if (!this.o.store.getMeeting(id)) return
+    const row = this.o.store.getMeeting(id)
+    if (!row) return
+    const ended = ENDED_STATUSES.has(code)
+    if (row.ended_at && !ended) {
+      // A late or out-of-order delivery must not bring an ended meeting back.
+      metrics.inc('webhook_late_status_total')
+      this.o.log.info({ botId: id, code }, 'status after meeting ended; ignored')
+      return
+    }
     if (code === 'in_call_recording') {
       const s = this.ensureSession(id)
       if (s && s.recordingStartedAt === undefined) s.recordingStartedAt = Date.now()
     }
-    const ended = ENDED_STATUSES.has(code)
     this.o.store.setStatus(id, code, ended)
     this.o.store.addEvent(id, 'status', { code, sub_code: evt.data.data?.sub_code ?? null })
     this.o.log.info({ botId: id, code, subCode: evt.data.data?.sub_code }, 'bot status')
     if (ended) this.endSession(id, code)
+  }
+
+  /**
+   * First delivery of webhook `id`? Persisted, so retries after a restart are caught too. If the
+   * database fails, the delivery is processed (it is signed and fresh) and the failure logged:
+   * a duplicate is cheaper than losing a question.
+   */
+  claimWebhook(id: string): boolean {
+    try {
+      return this.o.store.claimWebhook(id)
+    } catch (err) {
+      metrics.inc('errors_total', { stage: 'store' })
+      this.o.log.error({ webhookId: id, error: safeErrorMessage(err) }, 'webhook dedup unavailable')
+      return true
+    }
+  }
+
+  releaseWebhook(id: string): void {
+    try {
+      this.o.store.releaseWebhook(id)
+    } catch (err) {
+      metrics.inc('errors_total', { stage: 'store' })
+      this.o.log.error({ webhookId: id, error: safeErrorMessage(err) }, 'webhook release failed')
+    }
   }
 
   /** Stops every live pipeline (server shutdown). Bots stay in their calls until auto-leave. */
@@ -302,6 +421,7 @@ export class MeetingService {
       ...(this.o.debounceMs ? { debounceMs: this.o.debounceMs } : {}),
       ...(this.o.questionDebounceMs ? { questionDebounceMs: this.o.questionDebounceMs } : {}),
       answer: (q, transcript, hooks) => this.o.answer(q, transcript, row.project, hooks),
+      ...(this.o.limits ? { admit: () => (this.o.limits as UsageLimits).admit(id) } : {}),
       output: {
         say: (text, q) => this.sayAnswer(id, text, q),
         // Answer details and "queued" notices only go to the chat in "all" mode.
@@ -325,6 +445,7 @@ export class MeetingService {
         (audio) => this.playback(audio),
       ),
       narrators: new Map(),
+      seen: new Set(),
     }
     this.sessions.set(id, session)
     return session
@@ -426,16 +547,46 @@ export class MeetingService {
 
   private endSession(id: string, status: string): void {
     for (const n of this.sessions.get(id)?.narrators.values() ?? []) n.stop()
-    this.o.store.setStatus(id, status, true)
     this.sessions.delete(id)
+    this.o.limits?.forget(id)
+    this.o.store.setStatus(id, status, true)
   }
 
+  /**
+   * Telemetry for one pipeline event. Never throws: a database or logging failure must not
+   * break the question being handled (the pipeline calls this synchronously).
+   */
   private record(id: string, e: MeetingEvent): void {
+    try {
+      this.recordUnsafe(id, e)
+    } catch (err) {
+      metrics.inc('errors_total', { stage: 'store' })
+      try {
+        this.o.log.error(
+          { botId: id, event: e.type, error: safeErrorMessage(err) },
+          'could not record meeting event',
+        )
+      } catch {
+        // nothing left to do
+      }
+    }
+  }
+
+  /** Charges known Anthropic spend to the monthly ledger (budget enforcement). */
+  private charge(costUsd: number | undefined): void {
+    if (costUsd) this.o.store.addUsage(costUsd)
+  }
+
+  private recordUnsafe(id: string, e: MeetingEvent): void {
     switch (e.type) {
       case 'question': {
         const last = e.source.at(-1)
+        metrics.inc('questions_total')
+        metrics.observe('gate_ms', e.classification.latencyMs, { result: 'addressed' })
+        this.charge(e.classification.costUsd)
         this.sessions.get(id)?.timings.set(e.question.id, {
-          lastHeardAt: last?.timestamp ?? e.question.at,
+          // "Heard" = when its last words reached the server (not when they were said).
+          lastHeardAt: last?.receivedAt ?? last?.timestamp ?? e.question.at,
           sttLagMs: last ? this.sttLag.get(last) : undefined,
           gateMs: e.classification.latencyMs,
           gateDoneAt: Date.now(),
@@ -459,6 +610,8 @@ export class MeetingService {
       }
       case 'skipped':
         if (e.reason === 'not-addressed') {
+          metrics.observe('gate_ms', e.classification.latencyMs, { result: 'not-addressed' })
+          this.charge(e.classification.costUsd)
           this.o.store.addEvent(id, 'gate_rejected', {
             gateMs: e.classification.latencyMs,
             gateUsd: e.classification.costUsd,
@@ -470,6 +623,13 @@ export class MeetingService {
         const t = s?.timings.get(e.question.id)
         if (t) t.agentEndAt = Date.now()
         const m = e.result.meta
+        metrics.inc('agent_runs_total', { status: e.result.status })
+        metrics.observe('agent_ms', m.durationMs, { status: e.result.status })
+        if (m.errorKind) metrics.inc('agent_errors_total', { kind: m.errorKind })
+        if (m.unverifiedSources?.length) {
+          metrics.inc('agent_unverified_sources_total', undefined, m.unverifiedSources.length)
+        }
+        this.charge(m.costUsd)
         this.o.store.addEvent(id, 'answer', {
           id: e.question.id,
           status: e.result.status,
@@ -478,15 +638,41 @@ export class MeetingService {
           costUsd: m.costUsd ?? null,
           toolCalls: m.toolCalls.length,
           denied: m.denied.length,
+          // Verified references only; what failed verification is kept apart, never as evidence.
+          sources: e.result.answer.sources,
+          ...(m.unverifiedSources?.length ? { unverifiedSources: m.unverifiedSources } : {}),
+          ...(m.errorKind ? { errorKind: m.errorKind } : {}),
         })
+        if (e.result.status !== 'ok') {
+          this.o.log.warn(
+            {
+              botId: id,
+              question: e.question.id,
+              status: e.result.status,
+              errorKind: m.errorKind,
+              error: m.error ? safeErrorMessage(m.error) : undefined,
+              durationMs: m.durationMs,
+            },
+            'agent did not answer',
+          )
+        }
         break
       }
-      case 'error':
-        this.o.store.addEvent(id, 'error', {
-          message: e.error instanceof Error ? e.error.message : String(e.error),
-        })
-        this.o.log.error({ botId: id, err: e.error }, 'meeting pipeline error')
+      case 'limited':
+        metrics.inc('limit_exhausted_total', { reason: e.reason })
+        this.o.store.addEvent(id, 'limited', { id: e.question.id, reason: e.reason })
+        this.o.log.warn({ botId: id, question: e.question.id, reason: e.reason }, 'limit reached')
         break
+      case 'error': {
+        const stage = errorStage(e.error)
+        const message = safeErrorMessage(e.error)
+        metrics.inc('errors_total', { stage })
+        if (stage === 'tts') metrics.inc('tts_failures_total')
+        // Logged before storing: if the database is what failed, the log still has it.
+        this.o.log.error({ botId: id, stage, error: message }, 'meeting pipeline error')
+        this.o.store.addEvent(id, 'error', { stage, message })
+        break
+      }
       default:
         break
     }

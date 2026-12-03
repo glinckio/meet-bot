@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { z } from 'zod'
 import { type MeetingService, ServiceError } from '../live/service.js'
+import { metrics } from '../metrics.js'
 import { RecallError } from '../recall/client.js'
 
 /** Teams meeting links only (v1). */
@@ -46,7 +47,8 @@ export async function meetingRoutes(
   const fail = (reply: FastifyReply, err: unknown) => {
     if (err instanceof ServiceError) return reply.code(err.statusCode).send({ error: err.message })
     if (err instanceof RecallError) {
-      reply.log.error({ err }, 'Recall API error')
+      metrics.inc('errors_total', { stage: 'recall' })
+      reply.log.error({ status: err.status, error: err.message }, 'Recall API error')
       return reply.code(502).send({ error: err.message })
     }
     throw err
@@ -73,6 +75,9 @@ export async function meetingRoutes(
       return fail(reply, err)
     }
   })
+
+  // Operational counters and timings (see metrics.ts). Admin-only like the rest of this API.
+  app.get('/metrics', async () => metrics.snapshot())
 
   app.delete<{ Params: { id: string } }>('/meetings/:id', async (req, reply) => {
     try {

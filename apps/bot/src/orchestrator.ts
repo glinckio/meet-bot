@@ -30,7 +30,15 @@ export type MeetingEvent =
   | { type: 'queued'; question: Question; position: number }
   | { type: 'answering'; question: Question }
   | { type: 'answered'; question: Question; result: AgentResult }
+  | { type: 'limited'; question: Question; reason: LimitReason }
   | { type: 'error'; error: unknown }
+
+export type LimitReason = 'question-limit' | 'budget' | 'unavailable'
+
+/** Decision of `MeetingDeps.admit` for one question about to be answered. */
+export type Admission =
+  | { ok: true; release?: () => void }
+  | { ok: false; reason: LimitReason; spoken: string }
 
 export interface MeetingOutput {
   /**
@@ -63,6 +71,12 @@ export interface MeetingDeps {
   classify: Classifier
   answer(question: Question, transcript: Utterance[], hooks: AnswerHooks): Promise<AgentResult>
   output: MeetingOutput
+  /**
+   * Usage limits, checked right before a question reaches the agent (one question at a time,
+   * so checks cannot race within a meeting). A refusal is spoken, never dropped silently.
+   * `release` runs once the answer is done (e.g. to free a budget reservation).
+   */
+  admit?: (question: Question) => Admission
   onEvent?: (event: MeetingEvent) => void
   /** Silence from the same speaker before their words are considered a full utterance. */
   debounceMs?: number
@@ -113,6 +127,8 @@ export class Meeting {
     }
     if (!u.text.trim()) return
     this.transcript.add(u)
+    // Arrived too late to act on (a delayed delivery): context for later answers only.
+    if (u.contextOnly) return
 
     // Someone else started talking: whoever was talking before is done.
     for (const speaker of [...this.pending.keys()]) {
@@ -179,9 +195,11 @@ export class Meeting {
 
   /** Classifies a segment; resolves to the step that acts on the decision (run in order). */
   private async gate(seg: Segment): Promise<(() => Promise<void>) | undefined> {
-    const first = seg.parts[0]
+    // Chunks may arrive out of order: join them in the order they were said (stable sort).
+    const parts = [...seg.parts].sort((a, b) => a.timestamp - b.timestamp)
+    const first = parts[0]
     if (!first) return
-    const text = seg.parts.map((p) => p.text).join(' ')
+    const text = parts.map((p) => p.text).join(' ')
     const base = { speaker: seg.speaker, text, source: seg.parts }
 
     // Cheap local check first: no name, no LLM call.
@@ -237,6 +255,33 @@ export class Meeting {
   }
 
   private async handle(question: Question): Promise<void> {
+    const { output } = this.deps
+    let admission: Admission = { ok: true }
+    try {
+      admission = this.deps.admit?.(question) ?? admission
+    } catch (error) {
+      // A broken limit check must not answer for free nor lose the question: refuse politely.
+      this.emit({ type: 'error', error })
+      admission = { ok: false, reason: 'unavailable', spoken: FALLBACK.error }
+    }
+    if (!admission.ok) {
+      this.emit({ type: 'limited', question, reason: admission.reason })
+      try {
+        await output.say(admission.spoken, question)
+      } catch (error) {
+        this.emit({ type: 'error', error })
+      }
+      output.done?.(question)
+      return
+    }
+    try {
+      await this.answerAdmitted(question)
+    } finally {
+      admission.release?.()
+    }
+  }
+
+  private async answerAdmitted(question: Question): Promise<void> {
     this.emit({ type: 'answering', question })
     const { output } = this.deps
     const quietly = (fn: () => unknown) => {

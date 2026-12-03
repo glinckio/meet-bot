@@ -1,3 +1,5 @@
+import { redactSecrets } from '../redact.js'
+
 /**
  * ElevenLabs text-to-speech over plain REST (one endpoint, no SDK).
  * POST https://api.elevenlabs.io/v1/text-to-speech/{voice_id}?output_format=mp3_44100_128
@@ -106,7 +108,7 @@ export class ElevenLabsTts implements TextToSpeech {
 
     if (!res.ok) {
       // The body explains the failure (bad voice id, quota, auth); it never echoes the key.
-      const detail = (await res.text().catch(() => '')).slice(0, 300)
+      const detail = redactSecrets((await res.text().catch(() => '')).slice(0, 300))
       throw new TtsError(`ElevenLabs HTTP ${res.status}: ${detail}`, res.status)
     }
 

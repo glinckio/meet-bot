@@ -1,3 +1,5 @@
+import { redactSecrets } from '../redact.js'
+
 /**
  * Recall.ai REST client (meeting bots). Only the endpoints MeetBot needs.
  * Base URL is per region: https://<region>.recall.ai. Auth: "Authorization: <API key>".
@@ -168,8 +170,9 @@ export class RecallClient {
     }
     const text = await res.text().catch(() => '')
     if (!res.ok) {
+      // The body explains the failure; keep it short and scrub anything credential-like.
       throw new RecallError(
-        `Recall ${method} ${path}: HTTP ${res.status} ${text.slice(0, 300)}`,
+        `Recall ${method} ${path}: HTTP ${res.status} ${redactSecrets(text.slice(0, 300))}`,
         res.status,
       )
     }

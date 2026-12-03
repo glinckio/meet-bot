@@ -1,13 +1,17 @@
 export interface Utterance {
   speaker: string
   text: string
-  /** ms since epoch */
+  /** ms since epoch: when it was said (source time when known, else when it arrived). */
   timestamp: number
+  /** ms since epoch when the transcript reached the server (latency metrics). */
+  receivedAt?: number
   /** Spoken by the bot itself (never sent to the gate). */
   isBot?: boolean
+  /** Delivered too late to act on: kept as context only, never gated as a question. */
+  contextOnly?: boolean
 }
 
-/** Rolling window of what was said in one meeting. Oldest first. */
+/** Rolling window of what was said in one meeting. Oldest first (by `timestamp`). */
 export class TranscriptBuffer {
   private items: Utterance[] = []
 
@@ -15,9 +19,13 @@ export class TranscriptBuffer {
 
   add(u: Utterance): void {
     const text = u.text.replace(/\s+/g, ' ').trim()
-    if (!text) return
-    this.items.push({ ...u, text })
-    this.prune(u.timestamp)
+    if (!text || !Number.isFinite(u.timestamp)) return
+    const item = { ...u, text }
+    // Webhooks may arrive out of order: insert by time said, not by arrival.
+    let i = this.items.length
+    while (i > 0 && (this.items[i - 1] as Utterance).timestamp > item.timestamp) i--
+    this.items.splice(i, 0, item)
+    this.prune(this.latest())
   }
 
   /** Utterances from the last `ms` (relative to `now`, default: the latest utterance). */

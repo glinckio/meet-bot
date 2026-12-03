@@ -46,6 +46,16 @@ export class Voice {
     }
     return credits
   }
+
+  /**
+   * Retention for the disk cache: removes synthesized answers older than `olderThan`, keeping
+   * fixed phrases and fillers. 0 when the engine has no disk cache.
+   */
+  async purgeCache(olderThan: number): Promise<number> {
+    if (!(this.tts instanceof CachedTts)) return 0
+    const keep = [...Object.values(this.phrases), ...allFillers()].map(normalizeForSpeech)
+    return this.tts.purge(olderThan, keep)
+  }
 }
 
 export type VoiceConfig = Pick<

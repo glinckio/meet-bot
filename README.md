@@ -5,7 +5,9 @@ conversa e **só responde quando é chamado pelo nome**. Responde dúvidas sobre
 (somente leitura) e sobre regras de negócio (servidor MCP próprio). A resposta é falada na call;
 por padrão o bot não escreve no chat (`BOT_CHAT`).
 
-> Status: **Fase 5** implementada (Teams via Recall.ai), aguardando o teste numa reunião real. Próximo: controles de custo e segurança.
+> Status: **Fase 5** implementada (Teams via Recall.ai) e controles da Fase 6 (limites, orçamento,
+> retenção, endurecimento de segurança). Tudo validado por testes automatizados com serviços
+> simulados; **ainda falta o teste numa reunião real do Teams**.
 > Roadmap em `plano-meetbot.md`.
 
 ## Stack
@@ -24,8 +26,12 @@ apps/bot/                 servidor principal (Fastify)
   src/voice/              TTS ElevenLabs, cache em disco, frases fixas, normalização pt-BR
   src/recall/             cliente Recall.ai, verificação de assinatura, eventos, chat do Teams
   src/live/               sessões ao vivo: transcrição → reunião → voz/chat
-  src/routes/             /recall/realtime, /recall/webhook, /meetings (Bearer ADMIN_TOKEN)
-  src/store.ts            SQLite (node:sqlite): reuniões e eventos, sem transcrição
+  src/routes/             /recall/realtime, /recall/webhook, /meetings e /metrics (Bearer ADMIN_TOKEN)
+  src/store.ts            SQLite (node:sqlite): reuniões, eventos, ids de webhook, gasto mensal; sem transcrição
+  src/live/limits.ts      perguntas por reunião e orçamento mensal
+  src/retention.ts        limpeza periódica (TRANSCRIPT_RETENTION_DAYS)
+  src/metrics.ts          contadores e tempos em memória (GET /metrics)
+  src/redact.ts           máscara de credenciais em mensagens de erro
   src/cli/                pnpm ask / eval:agent / simulate / say / voices
   fixtures/               roteiros de reunião para o simulador
 packages/
@@ -74,7 +80,7 @@ sem chamar ferramenta, e o prompt fica em cache entre perguntas.
 - `spoken`: até 3 frases em pt-BR em tom de conversa (a primeira já responde), sem código nem
   markdown, números por extenso (vai para o TTS, frase a frase).
 - `chat`: markdown com trechos de código, `arquivo:linha` e IDs das regras (vai para o chat da reunião).
-- `sources`: o que foi consultado de fato.
+- `sources`: referências declaradas pelo agente **e conferidas pelo servidor** (linha "Evidências" abaixo).
 
 Para rodar local: `git clone https://github.com/glinckio/demo-shop repos/demo-shop`, chave em
 `ANTHROPIC_API_KEY` no `.env` da raiz (caminhos locais em `.env`: `REPOS_DIR=../../repos`,
@@ -85,8 +91,11 @@ Para rodar local: `git clone https://github.com/glinckio/demo-shop repos/demo-sh
 | Camada | Como |
 |---|---|
 | Ferramentas | só `Read`, `Grep`, `Glob` existem (`tools`); Bash/Write/Edit/Web/Task etc. em `disallowedTools`; `permissionMode: 'dontAsk'` nega o que não foi pré-aprovado |
-| Caminhos | hook `PreToolUse` nega `.env*`, `*.pem`, `*.key`, `id_rsa*`, `secrets/`, `*.tfstate`, `node_modules/`, `.git/` e qualquer caminho fora do repo |
-| Saída de busca | hook `PostToolUse` remove do resultado de `Grep`/`Glob` linhas vindas de arquivos sensíveis (um `Grep` no repo inteiro não vaza `.env`) |
+| Caminhos | hook `PreToolUse` nega qualquer caminho fora do repo, **também depois de resolver symlinks** (`realpath`: um link dentro do repo apontando para fora, ou para um `.env`, é negado; link sem destino também). Arquivos sensíveis negados em qualquer nível: `.env*`, `*.env`, `.envrc`, chaves e certificados (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.p8`, `*.ppk`, `*.jks`, `*.keystore`, `*.crt`, `*.cer`, `id_rsa*`…), `credentials.json`/`secrets.yaml` e afins, `service-account*.json`, `*.tfvars`, `*.tfstate`, `.terraformrc`, `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`, `.gitconfig`, `.ssh/`, `.aws/`, `.azure/`, `.kube/`, `.docker/`, `.gnupg/`, `node_modules/`, `.git/`. Código comum (`credentials.ts`, `secrets.ts`, `tsconfig.json`) continua legível. Se o guard falhar, nega |
+| Saída de busca | hook `PostToolUse` remove do resultado de `Grep`/`Glob` linhas de arquivos sensíveis e entradas que, resolvidas, apontam para fora do repo |
+| Ambiente | o processo do Claude Code recebe **só uma allow-list** de variáveis (`ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`, `PATH`, `HOME`, temp/locale/proxy/CA): chaves da Recall e da ElevenLabs, `ADMIN_TOKEN` e o segredo de webhook não chegam ao agente (`src/agent/agentEnv.ts`) |
+| Prompt injection | transcrição, pergunta e regras entram como dados delimitados (`<transcricao>`, `<pergunta>`, `<regras>`), com os delimitadores neutralizados dentro do conteúdo; o prompt manda tratar isso (e arquivos e saídas de ferramenta) como dados. **A segurança não depende do prompt**: ferramentas, caminhos e ambiente são impostos pelo código acima, e as evidências são conferidas depois |
+| Evidências | cada item de `sources` é validado: ID de regra precisa existir na KB; arquivo precisa estar no repo, passar pelo mesmo guard do `Read`, existir e ter as linhas citadas. O que não confere sai de `sources`, é marcado como "referência não verificada" no texto do chat e fica à parte (`unverifiedSources`) no evento `answer` |
 | Isolamento | `settingSources: []`, `strictMcpConfig`, `persistSession: false`: nada de settings, CLAUDE.md ou MCPs da máquina |
 | Custo/tempo | `maxTurns` 12, `maxBudgetUsd` 0,50 por pergunta, timeout 60 s → fala de fallback, nunca trava |
 | Infra | repos montados `:ro`, container não-root |
@@ -188,15 +197,97 @@ Configuração passo a passo em [docs/TEAMS.md](docs/TEAMS.md).
   atrasa 3–10 min), então a Recall usa a ElevenLabs Scribe v2 realtime (ou Deepgram, por env).
 - **Webhooks assinados**: todo POST da Recall é verificado (HMAC `whsec_`, janela de 5 min contra
   replay) antes de qualquer parse; sem segredo configurado, tudo é rejeitado.
+- **Sem processamento duplicado**: cada `webhook-id` é processado uma vez (tabela
+  `webhook_deliveries` no SQLite, vale após restart; ids guardados por 3 dias). Retentativa de algo
+  já processado recebe 200 e é ignorada; se o processamento falhar, o id é liberado e a resposta é
+  500, para a Recall tentar de novo. O mesmo segmento reenviado com outro id (mesmo participante,
+  mesmos timestamps e texto) também é descartado.
+- **Ordem da transcrição**: os trechos são ordenados pelo momento em que foram falados (offset da
+  gravação; horário absoluto da Recall como reserva), não pela chegada. Trecho que chega mais de
+  2 min depois de falado vira só contexto (não dispara resposta). Timestamp malformado não descarta
+  as palavras. Status que chega depois do fim da reunião não a reabre.
 - **Transparência / LGPD**: ao entrar, o bot avisa por voz que está transcrevendo a reunião e como
   chamá-lo. Transcrição só em memória (3 min); no SQLite ficam status, perguntas feitas ao
-  bot e metadados das respostas. Recall com zero data retention e sem vídeo.
+  bot e metadados das respostas, apagados após `TRANSCRIPT_RETENTION_DAYS` (seção abaixo). Recall
+  com zero data retention e sem vídeo.
 - **Voz sem atropelo**: ack, frases de espera e respostas passam por uma fila de áudio por reunião.
 - **Chat** (`BOT_CHAT`): `off` (padrão, só voz), `notice` (fixa também o aviso de transcrição no chat)
   ou `all` (também os detalhes de cada resposta e os avisos de fila, com o markdown convertido para o
   que o Teams aceita: texto, `<br>`, links, até 4096 caracteres).
 - Sem `RECALL_API_KEY`/`PUBLIC_BASE_URL`/`ANTHROPIC_API_KEY` o servidor sobe só com `/health` e
   avisa no log o que falta.
+
+## Limites, retenção e observabilidade
+
+- **Perguntas por reunião** (`MAX_QUESTIONS_PER_MEETING`, padrão 30): conferido antes de chamar o
+  agente; ao atingir, o bot **diz na call** que chegou ao limite (não descarta em silêncio). A
+  contagem sobrevive a restart (vem dos eventos `answer`).
+- **Orçamento mensal** (`MONTHLY_BUDGET_USD`, padrão 15, mês UTC): soma o custo do agente (o
+  `total_cost_usd` informado pelo SDK) e do classificador (tokens × preço do Haiku já usado no
+  código) numa tabela `usage_monthly`. Cada pergunta em andamento reserva `AGENT_MAX_BUDGET_USD`
+  (teto que o SDK impõe por pergunta), então reuniões simultâneas não estouram juntas. Com o
+  orçamento esgotado, o bot avisa na call e `POST /meetings` responde 429. **Não entram**: TTS da
+  ElevenLabs e Recall (cobrados em créditos/minutos, sem preço no código) e execuções sem custo
+  informado (timeout).
+- **Retenção** (`TRANSCRIPT_RETENTION_DAYS`, padrão 7): no boot e a cada hora, apaga reuniões
+  encerradas há mais que o prazo, com seus eventos (perguntas, quem perguntou, metadados); reuniões
+  que nunca reportaram fim e foram criadas antes do prazo; e o áudio de respostas no cache de TTS.
+  Reuniões ativas nunca são tocadas; saudação, frases fixas e de espera ficam no cache. Mantém só o
+  total gasto por mês (sem dados pessoais). Falhas vão para o log e para as métricas.
+- **Métricas**: `GET /metrics` (Bearer `ADMIN_TOKEN`) devolve JSON com contadores e tempos desde o
+  boot: webhooks processados, rejeitados, duplicados e com falha; segmentos de transcrição
+  (duplicados, atrasados); latência do processamento da transcrição, do gate e do agente;
+  execuções do agente por status e categoria de erro; falhas de TTS; perguntas; limites atingidos;
+  erros por etapa; execuções da retenção. Ficam em memória e zeram no restart.
+- **Logs** (pino): sem texto da transcrição e sem nome de participante; erros de provedores e do
+  agente vão resumidos e com padrões de credencial mascarados (`src/redact.ts`); os headers
+  `authorization`, `cookie`, `x-api-key` e as assinaturas de webhook são redigidos.
+- **Falhas**: o classificador tem timeout de 15 s (um gate travado seguraria todas as perguntas);
+  erro de banco ao gravar telemetria não derruba a resposta; se a reunião não puder ser gravada
+  no início, o bot é retirado da call; falhas do agente viram fala de fallback e são categorizadas
+  (`timeout`, `context_window`, `max_turns`, `budget`, `invalid_output`, `api`, `process`).
+  Não há retentativa automática do agente (evita respostas e custos duplicados).
+
+## Testes e validação
+
+```powershell
+pnpm lint
+```
+
+```powershell
+pnpm build
+```
+
+```powershell
+pnpm typecheck
+```
+
+```powershell
+pnpm test
+```
+
+Os testes não chamam serviços externos: Recall, ElevenLabs, classificador e o `query()` do Agent
+SDK são simulados, o SQLite roda em memória e os testes de symlink usam diretórios temporários
+(no Windows sem permissão para symlink de arquivo, um caso é pulado; no CI Linux roda tudo).
+Principais suítes: `security.test.ts` (allow-list de env, path guard com symlinks, arquivos
+sensíveis, evidências, prompt injection, redação de segredos), `reliability.test.ts` (dedup e
+assinatura de webhook, ordem e duplicatas da transcrição, limites, orçamento, retenção, falhas,
+métricas, privacidade dos logs) e `agentRun.test.ts` (loop do `askAgent` com o SDK simulado).
+
+**Validação manual (paga ou com credenciais)**: `pnpm ask`, `pnpm eval:agent` e `pnpm simulate`
+usam a API real; o fluxo completo só se valida numa reunião real do Teams (docs/TEAMS.md).
+
+## Limitações conhecidas
+
+- Ainda não testado numa reunião real do Teams; as integrações externas só foram exercitadas com
+  simulações.
+- Uma única instância: métricas e reservas de orçamento ficam na memória do processo.
+- O orçamento cobre só a Anthropic e só o custo informado; TTS e Recall ficam de fora.
+- Evidências provam que o arquivo, as linhas ou a regra existem e são permitidos, não que sustentam
+  a afirmação; o campo `consulted` só diz se o arquivo foi aberto com `Read`.
+- A proteção contra prompt injection reduz, mas não elimina, a chance de o modelo ser manipulado
+  a falar algo do repositório; o que ele pode ler continua limitado pelos guarda-corpos de código.
+- Sem rate limit nas rotas e um único `ADMIN_TOKEN`.
 
 ## Deploy (VPS)
 
@@ -208,9 +299,11 @@ Regras: não tocar em nada do S2T (`/srv/s2t/**`, containers `s2t-*`, Caddy); o 
 publica portas**; serviço `bot` na porta 8080, alcançado pelo Caddy via rede `s2t-edge`; container
 limitado a 1,5 CPU / 1536 MB.
 
-## Segurança (até aqui)
+## Segurança
 
 - Imagem multi-stage, só dependências de produção, roda como usuário não-root (`node`, uid 1000).
 - Sem portas publicadas; acesso só via Caddy (TLS automático).
 - Repositórios montados `:ro`. Segredos só em `.env` (fora do git e da imagem).
+- O agente não recebe o ambiente do processo (allow-list), não sai do repositório nem por symlink
+  e não lê arquivos de credenciais; ver "Guarda-corpos".
 - Deploy com chave SSH exclusiva e host key fixada; token do GHCR só durante o deploy.

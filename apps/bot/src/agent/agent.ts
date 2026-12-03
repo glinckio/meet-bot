@@ -2,6 +2,8 @@ import { resolve } from 'node:path'
 import { type Options, query, type SDKResultMessage } from '@anthropic-ai/claude-agent-sdk'
 import type { KnowledgeBase } from '@meetbot/mcp-business-rules'
 import type { Config } from '../config.js'
+import { buildAgentEnv } from './agentEnv.js'
+import { annotateUnverified, type EvidenceReport, validateSources } from './evidence.js'
 import { guardHooks, READ_TOOLS } from './hooks.js'
 import { type AskContext, buildSystemPrompt, buildUserPrompt } from './prompt.js'
 import { createRulesServer, RULES_SERVER } from './rulesServer.js'
@@ -44,6 +46,17 @@ export const FALLBACK = {
 
 export type AgentStatus = 'ok' | 'timeout' | 'error'
 
+/** Why a run failed, for logs and metrics (never shown to the meeting). */
+export type AgentErrorKind =
+  | 'timeout'
+  | 'context_window'
+  | 'max_turns'
+  | 'budget'
+  | 'invalid_output'
+  | 'api'
+  | 'process'
+  | 'no_result'
+
 export interface AgentResult {
   status: AgentStatus
   answer: Answer
@@ -61,6 +74,12 @@ export interface AgentResult {
     toolCalls: string[]
     denied: string[]
     error?: string
+    errorKind?: AgentErrorKind
+    /**
+     * Sources the agent declared that did not check out (missing file, bad line range, unknown
+     * rule, outside the repo…). They are removed from `answer.sources`.
+     */
+    unverifiedSources?: EvidenceReport['rejected']
   }
 }
 
@@ -132,7 +151,8 @@ export function buildQueryOptions(
     outputFormat: { type: 'json_schema', schema: answerJsonSchema },
     includePartialMessages: Boolean(opts.onSpeech),
     abortController,
-    env: { ...process.env, CLAUDE_AGENT_SDK_CLIENT_APP: 'meetbot/0.1' },
+    // Allow-list only: the SDK REPLACES the child env with this, so no other secret leaks in.
+    env: buildAgentEnv(),
   }
 }
 
@@ -145,6 +165,7 @@ export async function askAgent(ctx: AskContext, opts: AskOptions): Promise<Agent
   const timer = setTimeout(() => abort.abort(), config.AGENT_TIMEOUT_SECONDS * 1000)
   const started = Date.now()
   const toolCalls: string[] = []
+  const readPaths: string[] = []
   const denied: string[] = []
   let result: SDKResultMessage | undefined
   let error: string | undefined
@@ -163,6 +184,8 @@ export async function askAgent(ctx: AskContext, opts: AskOptions): Promise<Agent
         for (const block of msg.message.content) {
           if (block.type !== 'tool_use') continue
           toolCalls.push(block.name)
+          const fp = (block.input as { file_path?: unknown } | undefined)?.file_path
+          if (block.name === 'Read' && typeof fp === 'string') readPaths.push(fp)
           const p = progressOf(block.name)
           if (p) safely(() => opts.onProgress?.(p))
         }
@@ -172,7 +195,7 @@ export async function askAgent(ctx: AskContext, opts: AskOptions): Promise<Agent
     }
   } catch (err) {
     // A single-shot query() throws after yielding an error result; keep what we got.
-    error = (err as Error).message
+    error = err instanceof Error ? err.message : String(err)
   } finally {
     clearTimeout(timer)
   }
@@ -201,22 +224,87 @@ export async function askAgent(ctx: AskContext, opts: AskOptions): Promise<Agent
       status: 'timeout',
       answer: { spoken: FALLBACK.timeout, sources: [] },
       ...streamedSpoken,
-      meta,
+      meta: { ...meta, errorKind: 'timeout' },
     }
   }
+  let kind: AgentErrorKind | undefined
   if (result?.subtype === 'success' && !result.is_error) {
     const parsed = answerSchema.safeParse(result.structured_output)
-    if (parsed.success) return { status: 'ok', answer: parsed.data, ...streamedSpoken, meta }
+    if (parsed.success) {
+      const answer = verifyAnswer(parsed.data, repoDir, opts.kb, readPaths)
+      return {
+        status: 'ok',
+        answer: answer.answer,
+        ...streamedSpoken,
+        meta: answer.rejected.length ? { ...meta, unverifiedSources: answer.rejected } : meta,
+      }
+    }
     error = `invalid structured output: ${parsed.error.message}`
+    kind = 'invalid_output'
   } else if (result) {
     error = error ?? `agent ended with ${result.subtype}`
   }
+  const message = error ?? 'no result message'
   return {
     status: 'error',
     answer: { spoken: FALLBACK.error, sources: [] },
     ...streamedSpoken,
-    meta: { ...meta, error: error ?? 'no result message' },
+    meta: { ...meta, error: message, errorKind: kind ?? classifyAgentError(message, result) },
   }
+}
+
+/**
+ * Keeps only sources that check out (see evidence.ts) and flags rejected references the
+ * agent repeated in the chat text. The answer keeps its shape.
+ */
+export function verifyAnswer(
+  answer: Answer,
+  repoDir: string,
+  kb: Pick<KnowledgeBase, 'rules'>,
+  readPaths: readonly string[] = [],
+): { answer: Answer; rejected: EvidenceReport['rejected'] } {
+  let report: EvidenceReport
+  try {
+    report = validateSources(answer.sources, { root: repoDir, ruleIds: kb.rules, readPaths })
+  } catch {
+    // Validation must never lose the answer; it just cannot vouch for any source.
+    report = {
+      verified: [],
+      rejected: answer.sources.map((ref) => ({ ref, reason: 'malformed' as const })),
+    }
+  }
+  const sources = report.verified.map((v) => v.ref)
+  const chat =
+    answer.chat !== undefined ? annotateUnverified(answer.chat, report.rejected) : undefined
+  return {
+    answer: { ...answer, sources, ...(chat !== undefined ? { chat } : {}) },
+    rejected: report.rejected,
+  }
+}
+
+/** Maps an SDK failure to a coarse category for logs/metrics. */
+export function classifyAgentError(
+  message: string,
+  result?: Pick<SDKResultMessage, 'subtype'>,
+): AgentErrorKind {
+  const sub = result?.subtype as string | undefined
+  if (sub === 'error_max_turns') return 'max_turns'
+  if (sub === 'error_max_budget_usd') return 'budget'
+  if (sub === 'error_max_structured_output_retries') return 'invalid_output'
+  const m = message.toLowerCase()
+  if (/prompt is too long|context (window|length)|too many tokens|max(imum)? context/.test(m)) {
+    return 'context_window'
+  }
+  if (/budget/.test(m)) return 'budget'
+  if (/max(imum)? turns/.test(m)) return 'max_turns'
+  if (/exited with code|process exited|spawn|killed|sigterm|sigkill|enoent/.test(m)) {
+    return 'process'
+  }
+  if (/\b[45]\d\d\b|overloaded|rate.?limit|api error|authentication|unauthorized/.test(m)) {
+    return 'api'
+  }
+  if (message === 'no result message') return 'no_result'
+  return result ? 'api' : 'process'
 }
 
 const safely = (fn: () => void) => {

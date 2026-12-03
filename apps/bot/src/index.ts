@@ -4,8 +4,10 @@ import { askAgent } from './agent/agent.js'
 import { loadKnowledge } from './agent/rulesServer.js'
 import { loadConfig } from './config.js'
 import { createHaikuClassifier } from './gate/classifier.js'
+import { UsageLimits } from './live/limits.js'
 import { MeetingService } from './live/service.js'
 import { RecallClient } from './recall/client.js'
+import { scheduleRetention } from './retention.js'
 import { buildServer, type ServerDeps } from './server.js'
 import { Store } from './store.js'
 import { createVoice } from './voice/index.js'
@@ -17,7 +19,12 @@ const config = loadConfig()
  * The live meeting pipeline needs Anthropic + Recall + a public URL. Without them the server
  * still starts (health only), so a half-configured deploy never crash-loops.
  */
-async function buildDeps(): Promise<{ deps?: ServerDeps; store?: Store; missing: string[] }> {
+async function buildDeps(): Promise<{
+  deps?: ServerDeps
+  store?: Store
+  voice?: ReturnType<typeof createVoice>
+  missing: string[]
+}> {
   const missing = (
     [
       ['ANTHROPIC_API_KEY', config.ANTHROPIC_API_KEY],
@@ -32,6 +39,7 @@ async function buildDeps(): Promise<{ deps?: ServerDeps; store?: Store; missing:
   const store = new Store(join(resolve(config.DATA_DIR), 'meetbot.db'))
   const kb = await loadKnowledge(resolve(config.KNOWLEDGE_DIR))
   const reposDir = resolve(config.REPOS_DIR)
+  const voice = createVoice(config, join(resolve(config.DATA_DIR), 'tts-cache'))
   const service = new MeetingService({
     botName: config.BOT_NAME,
     botAliases: config.BOT_NAME_ALIASES,
@@ -48,8 +56,14 @@ async function buildDeps(): Promise<{ deps?: ServerDeps; store?: Store; missing:
       apiKey: config.RECALL_API_KEY as string,
       region: config.RECALL_REGION,
     }),
-    voice: createVoice(config, join(resolve(config.DATA_DIR), 'tts-cache')),
+    voice,
     store,
+    limits: new UsageLimits({
+      store,
+      maxQuestionsPerMeeting: config.MAX_QUESTIONS_PER_MEETING,
+      monthlyBudgetUsd: config.MONTHLY_BUDGET_USD,
+      reservePerQuestionUsd: config.AGENT_MAX_BUDGET_USD,
+    }),
     classify: createHaikuClassifier({
       model: config.GATE_MODEL,
       botName: config.BOT_NAME,
@@ -75,11 +89,25 @@ async function buildDeps(): Promise<{ deps?: ServerDeps; store?: Store; missing:
       error: (o, m) => app.log.error(o, m),
     },
   })
-  return { deps: { service }, store, missing }
+  return { deps: { service }, store, voice, missing }
 }
 
-const { deps, store, missing } = await buildDeps()
+const { deps, store, voice, missing } = await buildDeps()
 const app = buildServer(config, deps)
+
+const stopRetention =
+  store && deps
+    ? scheduleRetention({
+        store,
+        days: config.TRANSCRIPT_RETENTION_DAYS,
+        activeIds: () => deps.service.activeIds(),
+        ...(voice ? { purgeAudio: (olderThan: number) => voice.purgeCache(olderThan) } : {}),
+        log: {
+          info: (o, m) => app.log.info(o, m),
+          error: (o, m) => app.log.error(o, m),
+        },
+      })
+    : undefined
 
 if (missing.length) app.log.warn({ missing }, 'meeting pipeline disabled: missing configuration')
 else {
@@ -93,6 +121,7 @@ else {
 const shutdown = async (signal: string) => {
   app.log.info({ signal }, 'shutting down')
   try {
+    stopRetention?.()
     await deps?.service.close()
     await app.close()
     store?.close()

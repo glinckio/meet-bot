@@ -17,7 +17,14 @@ export function buildServer(
     logger: {
       level: config.LOG_LEVEL,
       // Never log credentials that may arrive in headers.
-      redact: ['req.headers.authorization', 'req.headers["webhook-signature"]'],
+      redact: [
+        'req.headers.authorization',
+        'req.headers.cookie',
+        'req.headers["x-api-key"]',
+        'req.headers["xi-api-key"]',
+        'req.headers["webhook-signature"]',
+        'req.headers["svix-signature"]',
+      ],
     },
     // Behind Caddy: trust X-Forwarded-* from the reverse proxy.
     trustProxy: true,
