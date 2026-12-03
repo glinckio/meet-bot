@@ -232,11 +232,18 @@ const meeting = new Meeting({
   botName: config.BOT_NAME,
   prefilter,
   classify,
-  answer: async (q, transcript) =>
+  answer: async (q, transcript, hooks) =>
     kb
       ? askAgent(
           { question: q.text, askedBy: q.askedBy, transcript },
-          { config, kb, project, deep: false },
+          {
+            config,
+            kb,
+            project,
+            deep: false,
+            onProgress: hooks.onProgress,
+            onSpeech: hooks.onSpeech,
+          },
         )
       : fakeAnswer(q),
   output: {
@@ -251,10 +258,12 @@ const meeting = new Meeting({
     ack: voice
       ? async () => saveAudio('ack', await voice.phrase('ack'))
       : () => log(`🗣  ${config.BOT_NAME}: (ack) Boa, deixa eu ver.`),
+    progress: (_q, p) => log(`⏳ agente usando ${p.tool} (${p.kind})`),
     chat: (md) => log(`💬 chat:\n${md.replace(/^/gm, '          ')}`),
   },
   onEvent,
   debounceMs,
+  questionDebounceMs: debounceMs,
 })
 
 log(

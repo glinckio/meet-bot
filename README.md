@@ -60,15 +60,19 @@ Scripts:
 | `pnpm ask "pergunta"` | pergunta ao agente pelo terminal (**pago**). `--deep` usa o modelo "profundo", `--json` para máquina |
 | `pnpm eval:agent` | roda as 10 perguntas de aceite e imprime a tabela abaixo (**pago**, ~US$ 0,15) |
 | `pnpm simulate fixtures/meeting-demo.txt` | reunião simulada pelo pipeline real (**pago**, ~US$ 0,07). `--gate-only` só o gate (~US$ 0,001), `--fake` grátis, `--audio` gera os mp3 |
-| `pnpm say "texto"` | fala um texto em `apps/bot/out/` (**pago**, créditos ElevenLabs). `--dry` só mostra o texto normalizado, `--phrases` gera as frases fixas |
+| `pnpm say "texto"` | fala um texto em `apps/bot/out/` (**pago**, créditos ElevenLabs). `--dry` só mostra o texto normalizado, `--phrases` gera as frases fixas e as de espera |
+| `pnpm voice-ab` | a mesma resposta em 4 versões (flash × v4 turbo, texto formal × conversacional) para comparar de ouvido (**pago**, ~150 créditos). `--dry` só mostra os textos |
 | `pnpm voices` | lista as vozes da conta com prévia (grátis). `--library` busca vozes pt-BR na biblioteca |
 
 ## Agente
 
-Pergunta → Claude Agent SDK (`claude-sonnet-5-5`, effort `medium`) com acesso **somente leitura**
-ao repositório do projeto e às regras de negócio → `{ spoken, chat?, sources }`.
+Pergunta → Claude Agent SDK (`claude-sonnet-5-5`, effort `low`) com acesso **somente leitura**
+ao repositório do projeto e às regras de negócio → `{ spoken, chat?, sources }`. A base de regras
+inteira vai no system prompt quando cabe (até 40 mil caracteres): pergunta de regra é respondida
+sem chamar ferramenta, e o prompt fica em cache entre perguntas.
 
-- `spoken`: até 3 frases em pt-BR, sem código nem markdown, números por extenso (vai para o TTS).
+- `spoken`: até 3 frases em pt-BR em tom de conversa (a primeira já responde), sem código nem
+  markdown, números por extenso (vai para o TTS, frase a frase).
 - `chat`: markdown com trechos de código, `arquivo:linha` e IDs das regras (vai para o chat da reunião).
 - `sources`: o que foi consultado de fato.
 
@@ -114,12 +118,18 @@ certo, fala com até 3 frases e sem código/markdown (critérios em `apps/bot/sr
 revisão manual. Na primeira rodada a fala da #7 trouxe um exemplo numérico errado (o chat estava
 certo); o prompt passou a proibir contas novas na fala e a exigir coerência com o chat.
 
+**Depois da otimização de latência** (2026-12-03: regras no prompt, effort `low`, fala conversacional):
+10/10, perguntas de regra em **2,5–3,8 s** com 2 turnos e ~US$ 0,004; perguntas de código em
+5–9 s e ~US$ 0,01–0,025. O eval roda com `BOT_CHAT=all` porque alguns critérios procuram
+identificadores de código que só vão nos detalhes.
+
 ## Gate de menção
 
 Cada fala passa por:
 
-1. **Debounce** (1,5 s de silêncio da mesma pessoa; outra pessoa falando fecha na hora): junta
-   uma pergunta dita em pedaços.
+1. **Debounce** (`DEBOUNCE_MS`=0,9 s de silêncio da mesma pessoa, `QUESTION_DEBOUNCE_MS`=0,4 s
+   quando a fala já termina com "?"; outra pessoa falando fecha na hora): junta uma pergunta dita
+   em pedaços.
 2. **Pré-filtro local**: nome sem acento, distância de edição ≤ 2, também juntando duas palavras
    (`jarves`, `jar vis`, `Járvis`). Sem o nome → descarta **sem chamar LLM**. `BOT_NAME_ALIASES`
    acrescenta apelidos.
@@ -152,7 +162,13 @@ Texto falado → normalização pt-BR → ElevenLabs (`eleven_flash_v2_5`, `lang
   `10x` → "dez vezes", `5%`, `14h30`, números com gênero ("duas parcelas") e siglas (CPF, SKU).
 - **Cache em disco** (`DATA_DIR/tts-cache`, chave = voz + modelo + texto): saudação (com o aviso de
   que o bot transcreve a reunião), "Boa, deixa eu ver.", erro e despedida são pagos uma vez.
-- **Ack**: o "deixa eu ver" toca assim que o agente começa, sem atrasar a resposta.
+- **Frases de espera** (`src/voice/fillers.ts`, em cache): um "deixa eu ver" variado assim que o
+  agente começa; depois, no máximo duas frases curtas enquanto ele trabalha ("tô olhando nas
+  regras", "vou dar uma olhada no código", "só mais um pouquinho"), nunca por cima de outro áudio.
+- **Resposta em streaming**: a fala é extraída do JSON do agente enquanto ele escreve e sintetizada
+  frase a frase; todo áudio passa por uma fila por reunião (ordem garantida, sem atropelo).
+- **Latência**: cada resposta grava um evento `latency` (debounce, gate, agente, TTS, upload e o
+  total até a primeira frase) no SQLite e no log.
 - **Trocar a voz**: `pnpm voices` / `pnpm voices --library`, ouça a prévia e mude
   `ELEVENLABS_VOICE_ID` no `.env`. `ELEVENLABS_MODEL_ID=eleven_v4_turbo` é mais expressivo e mais caro.
 
@@ -175,7 +191,7 @@ Configuração passo a passo em [docs/TEAMS.md](docs/TEAMS.md).
 - **Transparência / LGPD**: ao entrar, o bot avisa por voz que está transcrevendo a reunião e como
   chamá-lo. Transcrição só em memória (3 min); no SQLite ficam status, perguntas feitas ao
   bot e metadados das respostas. Recall com zero data retention e sem vídeo.
-- **Voz sem atropelo**: o "deixa eu ver" toca na hora; cada resposta espera o áudio anterior terminar.
+- **Voz sem atropelo**: ack, frases de espera e respostas passam por uma fila de áudio por reunião.
 - **Chat** (`BOT_CHAT`): `off` (padrão, só voz), `notice` (fixa também o aviso de transcrição no chat)
   ou `all` (também os detalhes de cada resposta e os avisos de fila, com o markdown convertido para o
   que o Teams aceita: texto, `<br>`, links, até 4096 caracteres).

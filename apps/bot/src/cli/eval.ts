@@ -69,7 +69,7 @@ export const CASES: Case[] = [
     n: 8,
     kind: 'código',
     question: 'Como o código decide quantos dias leva a separação do pedido?',
-    expect: [['deliveryEstimate.ts'], ['14']],
+    expect: [['deliveryEstimate.ts'], ['14', 'quatorze', 'catorze']],
   },
   {
     n: 9,
@@ -113,7 +113,8 @@ if (!config.ANTHROPIC_API_KEY) {
   process.exit(2)
 }
 const kb = await loadKnowledge(resolve(config.KNOWLEDGE_DIR))
-const cases = values.only ? CASES.filter((c) => String(c.n) === values.only) : CASES
+const only = values.only?.split(',')
+const cases = only ? CASES.filter((c) => only.includes(String(c.n))) : CASES
 
 const rows: string[] = []
 const raw: unknown[] = []
@@ -123,7 +124,13 @@ for (const c of cases) {
   process.stderr.write(`[${c.n}/${CASES.length}] ${c.question}\n`)
   const r = await askAgent(
     { question: c.question },
-    { config, kb, project: config.DEFAULT_PROJECT, deep: values.deep ?? false },
+    // Chat on: the expectations look for code identifiers, which only go in the details.
+    {
+      config: { ...config, BOT_CHAT: 'all' },
+      kb,
+      project: config.DEFAULT_PROJECT,
+      deep: values.deep ?? false,
+    },
   )
   const g = grade(c, r)
   totalCost += r.meta.costUsd ?? 0

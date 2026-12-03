@@ -3,13 +3,13 @@
  *
  *   pnpm say "O estorno no Pix sai em até 1 dia útil, R$ 199,90."   # → out/say-<time>.mp3
  *   pnpm say --dry "R$ 1.234,56 em 10x"                            # free: only prints the normalized text
- *   pnpm say --phrases                                             # generates the fixed phrases once
+ *   pnpm say --phrases                                             # generates the fixed phrases and fillers once
  */
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { loadConfig } from '../config.js'
-import { createVoice, normalizeForSpeech, type PhraseKey } from '../voice/index.js'
+import { allFillers, createVoice, normalizeForSpeech, type PhraseKey } from '../voice/index.js'
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
@@ -40,7 +40,19 @@ const outDir = resolve('out')
 await mkdir(outDir, { recursive: true })
 
 const jobs: [string, () => ReturnType<typeof voice.speak>][] = values.phrases
-  ? (Object.keys(voice.phrases) as PhraseKey[]).map((k) => [`phrase-${k}`, () => voice.phrase(k)])
+  ? [
+      ...(Object.keys(voice.phrases) as PhraseKey[]).map(
+        (k) =>
+          [`phrase-${k}`, () => voice.phrase(k)] as [string, () => ReturnType<typeof voice.speak>],
+      ),
+      ...allFillers().map(
+        (t, i) =>
+          [`filler-${i + 1}`, () => voice.speak(t)] as [
+            string,
+            () => ReturnType<typeof voice.speak>,
+          ],
+      ),
+    ]
   : [[`say-${stamp}`, () => voice.speak(text)]]
 
 let chars = 0

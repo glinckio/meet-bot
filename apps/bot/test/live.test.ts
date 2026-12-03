@@ -7,7 +7,7 @@ import { signRecallPayload } from '../src/recall/verify.js'
 import { checkBearer } from '../src/routes/meetings.js'
 import { buildServer } from '../src/server.js'
 import { Store } from '../src/store.js'
-import { Voice } from '../src/voice/index.js'
+import { FILLERS, Voice } from '../src/voice/index.js'
 
 const SECRET = `whsec_${Buffer.from('another-test-secret').toString('base64')}`
 const TOKEN = 'admin-token-for-tests'
@@ -269,14 +269,22 @@ describe('Recall webhooks', () => {
       text: 'Jarvis, qual o prazo do estorno no Pix?',
     })
     const audios = recall.outputAudio.mock.calls.map((c) => String(c[1]))
-    expect(audios).toContain('mp3:Boa, deixa eu ver.')
+    expect(FILLERS.ack.map((t) => `mp3:${t}`)).toContain(audios[0])
     expect(audios).toContain('mp3:Até um dia útil.')
     expect(recall.sendChat).toHaveBeenCalledWith(
       'bot-1',
       expect.stringContaining('EST-002: até 1 dia útil.'),
     )
     const kinds = store.events('bot-1').map((e) => e.kind)
-    expect(kinds).toEqual(expect.arrayContaining(['created', 'question', 'answer']))
+    expect(kinds).toEqual(expect.arrayContaining(['created', 'question', 'answer', 'latency']))
+    const lat = JSON.parse(
+      store.events('bot-1').find((e) => e.kind === 'latency')?.data ?? '{}',
+    ) as Record<string, number | null>
+    expect(lat).toMatchObject({ id: expect.any(Number), gateMs: 1, sttLagMs: null })
+    // Ends with "?": the short question debounce (fakes are instant otherwise).
+    expect(lat.debounceMs).toBeGreaterThanOrEqual(350)
+    expect(lat.sentences).toBe(1)
+    expect(lat.totalMs).toBeGreaterThanOrEqual(lat.debounceMs ?? 0)
   })
 
   it('drops speech without the bot name and never calls the LLM', async () => {

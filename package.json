@@ -19,7 +19,8 @@
     "eval:agent": "pnpm --silent --filter bot eval:agent",
     "simulate": "pnpm --silent --filter bot simulate",
     "say": "pnpm --silent --filter bot say",
-    "voices": "pnpm --silent --filter bot voices"
+    "voices": "pnpm --silent --filter bot voices",
+    "voice-ab": "pnpm --silent --filter bot voice-ab"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.9",

@@ -1,5 +1,6 @@
 import type { Config } from '../config.js'
 import { CachedTts } from './cache.js'
+import { allFillers } from './fillers.js'
 import { normalizeForSpeech } from './normalize.js'
 import { fixedPhrases, type PhraseKey } from './phrases.js'
 import { ElevenLabsTts, type SpeechResult, type TextToSpeech, toLanguageCode } from './tts.js'
@@ -35,6 +36,16 @@ export class Voice {
     for (const key of Object.keys(this.phrases) as PhraseKey[]) out[key] = await this.phrase(key)
     return out
   }
+
+  /** Makes sure every filler is in the disk cache. Returns the credits spent (0 when cached). */
+  async warmupFillers(): Promise<number> {
+    let credits = 0
+    for (const text of allFillers()) {
+      const r = await this.speak(text)
+      if (!r.cached) credits += r.characters
+    }
+    return credits
+  }
 }
 
 export type VoiceConfig = Pick<
@@ -60,5 +71,6 @@ export function createVoice(config: VoiceConfig, cacheDir: string): Voice | unde
   return new Voice(new CachedTts(engine, cacheDir, engine.fingerprint), config.BOT_NAME)
 }
 
+export { allFillers, FILLERS, type FillerKind, FillerPicker, WaitNarrator } from './fillers.js'
 export { normalizeForSpeech } from './normalize.js'
 export type { PhraseKey } from './phrases.js'

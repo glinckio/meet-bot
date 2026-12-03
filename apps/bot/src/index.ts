@@ -55,8 +55,13 @@ async function buildDeps(): Promise<{ deps?: ServerDeps; store?: Store; missing:
       botName: config.BOT_NAME,
       aliases: config.BOT_NAME_ALIASES,
     }),
-    answer: (q, transcript, project) =>
-      askAgent({ question: q.text, askedBy: q.askedBy, transcript }, { config, kb, project }),
+    answer: (q, transcript, project, hooks) =>
+      askAgent(
+        { question: q.text, askedBy: q.askedBy, transcript },
+        { config, kb, project, onProgress: hooks.onProgress, onSpeech: hooks.onSpeech },
+      ),
+    debounceMs: config.DEBOUNCE_MS,
+    questionDebounceMs: config.QUESTION_DEBOUNCE_MS,
     projectExists: (project) => {
       try {
         return statSync(join(reposDir, project)).isDirectory()

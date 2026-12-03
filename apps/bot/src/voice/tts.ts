@@ -33,9 +33,19 @@ export interface ElevenLabsOptions {
   /** ISO 639-1, e.g. "pt". Forces the language for the model and its text normalization. */
   languageCode?: string
   outputFormat?: string
+  /** Per-request overrides of the voice's saved settings (lower stability = more expressive). */
+  voiceSettings?: VoiceSettings
   timeoutMs?: number
   baseUrl?: string
   fetch?: typeof fetch
+}
+
+export interface VoiceSettings {
+  stability?: number
+  similarity_boost?: number
+  style?: number
+  speed?: number
+  use_speaker_boost?: boolean
 }
 
 /** "pt-BR" → "pt". */
@@ -52,7 +62,13 @@ export class ElevenLabsTts implements TextToSpeech {
   /** Identifies everything that changes the audio; used as part of the cache key. */
   get fingerprint(): string {
     const o = this.opts
-    return [o.voiceId, o.modelId, o.languageCode ?? '', o.outputFormat ?? 'mp3_44100_128'].join('|')
+    return [
+      o.voiceId,
+      o.modelId,
+      o.languageCode ?? '',
+      o.outputFormat ?? 'mp3_44100_128',
+      ...(o.voiceSettings ? [JSON.stringify(o.voiceSettings)] : []),
+    ].join('|')
   }
 
   async synthesize(text: string): Promise<SpeechResult> {
@@ -78,6 +94,7 @@ export class ElevenLabsTts implements TextToSpeech {
           model_id: o.modelId,
           ...(o.languageCode ? { language_code: o.languageCode } : {}),
           apply_text_normalization: 'auto',
+          ...(o.voiceSettings ? { voice_settings: o.voiceSettings } : {}),
         }),
         signal: AbortSignal.timeout(o.timeoutMs ?? 15_000),
       })

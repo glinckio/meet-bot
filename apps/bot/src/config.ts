@@ -35,6 +35,9 @@ const envSchema = z.object({
   DEFAULT_PROJECT: z.string().default('demo-shop'),
   /** Meeting chat: off (voice only) | notice (pinned join notice) | all (also answer details). */
   BOT_CHAT: z.enum(['off', 'notice', 'all']).default('off'),
+  /** Silence (ms) that closes what someone said; shorter when it already ends with "?". */
+  DEBOUNCE_MS: intWithDefault(900),
+  QUESTION_DEBOUNCE_MS: intWithDefault(400),
 
   // Anthropic (required from Phase 2 on)
   ANTHROPIC_API_KEY: optionalString,
@@ -42,7 +45,7 @@ const envSchema = z.object({
   AGENT_DEEP_MODEL: z.string().default('claude-opus-5-5'),
   GATE_MODEL: z.string().default('claude-haiku-5-5'),
   AGENT_TIMEOUT_SECONDS: intWithDefault(60),
-  AGENT_EFFORT: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).default('medium'),
+  AGENT_EFFORT: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).default('low'),
   AGENT_MAX_TURNS: intWithDefault(12),
   AGENT_MAX_BUDGET_USD: z.preprocess(
     (v) => (v === '' ? undefined : v),

@@ -1,7 +1,7 @@
 import type { AgentResult } from '../agent/agent.js'
 import type { Classifier } from '../gate/classifier.js'
 import { NamePrefilter } from '../gate/prefilter.js'
-import { Meeting, type MeetingEvent, type Question } from '../orchestrator.js'
+import { type AnswerHooks, Meeting, type MeetingEvent, type Question } from '../orchestrator.js'
 import { markdownToTeamsChat } from '../recall/chat.js'
 import type { CreateBotInput, RecallBot } from '../recall/client.js'
 import {
@@ -13,7 +13,8 @@ import {
 } from '../recall/events.js'
 import type { MeetingRow, Store } from '../store.js'
 import type { Utterance } from '../transcript/buffer.js'
-import type { Voice } from '../voice/index.js'
+import { type Voice, WaitNarrator } from '../voice/index.js'
+import { AudioQueue } from './audioQueue.js'
 
 /** The slice of RecallClient the service uses (fakeable in tests). */
 export interface RecallApi {
@@ -46,11 +47,20 @@ export interface ServiceOptions {
   voice: Voice | undefined
   store: Store
   classify: Classifier
-  answer(question: Question, transcript: Utterance[], project: string): Promise<AgentResult>
+  answer(
+    question: Question,
+    transcript: Utterance[],
+    project: string,
+    hooks: AnswerHooks,
+  ): Promise<AgentResult>
   projectExists(project: string): boolean
   log: Logger
   /** Wait for the audio to finish before the next one (ms per byte of 128 kbps mp3). */
   playbackDelay?: (mp3: Buffer) => Promise<void>
+  /** Silence before a "só mais um pouquinho" while the agent works. */
+  slowFillerMs?: number
+  debounceMs?: number
+  questionDebounceMs?: number
 }
 
 export type ChatMode = 'off' | 'notice' | 'all'
@@ -69,13 +79,67 @@ interface Session {
   id: string
   project: string
   meeting: Meeting
+  /** Wall clock when Recall started recording (word timestamps are relative to it). */
+  recordingStartedAt?: number
+  /** Per-question timing, filled as the question moves through the pipeline. */
+  timings: Map<number, Timing>
+  /** Everything the bot says in this call goes through here, one clip at a time. */
+  audio: AudioQueue
+  /** Silence fillers of the question being answered. */
+  narrators: Map<number, WaitNarrator>
+}
+
+interface Timing {
+  /** When the last utterance of the question arrived. */
+  lastHeardAt: number
+  sttLagMs?: number | undefined
+  gateMs: number
+  gateDoneAt: number
+  agentStartAt?: number
+  agentEndAt?: number
+  ackSentAt?: number
+  firstTextAt?: number
+  firstTtsMs?: number
+  firstUploadMs?: number
+  firstAudioAt?: number
+  sentences: number
+}
+
+/** Latency of one answered question (ms). "Heard" = transcript of its last words received. */
+export interface LatencyBreakdown {
+  id: number
+  /** End of speech (word timestamp) → transcript received. Needs the recording start. */
+  sttLagMs: number | null
+  /** Heard → segment closed (silence wait). */
+  debounceMs: number
+  gateMs: number
+  /** Waiting for an earlier answer. */
+  queueMs: number
+  /** Heard → first filler ("deixa eu ver") sent. */
+  ackMs: number | null
+  /** Agent start → first sentence of the answer written. */
+  firstTextMs: number | null
+  /** Agent start → agent done. */
+  agentMs: number | null
+  /** TTS and upload of the first sentence. */
+  ttsMs: number | null
+  uploadMs: number | null
+  /** Heard → first sentence of the answer sent to the call: the wait people feel. */
+  totalMs: number | null
+  /** Pieces the answer was spoken in (1 = not streamed). */
+  sentences: number
 }
 
 /** 128 kbps mp3 → seconds of audio. */
 export const mp3Seconds = (mp3: Buffer) => (mp3.length * 8) / 128_000
 
+/** Sends the next clip slightly before this one ends (the upload takes a moment too). */
+const PLAYBACK_LEAD_MS = 150
+
 const defaultPlaybackDelay = (mp3: Buffer) =>
-  new Promise<void>((r) => setTimeout(r, Math.min(mp3Seconds(mp3), 60) * 1000))
+  new Promise<void>((r) =>
+    setTimeout(r, Math.max(0, Math.min(mp3Seconds(mp3), 60) * 1000 - PLAYBACK_LEAD_MS)),
+  )
 
 export function joinNotice(botName: string, project: string): string {
   return (
@@ -90,6 +154,7 @@ export class MeetingService {
   private readonly sessions = new Map<string, Session>()
   private readonly prefilter: NamePrefilter
   private readonly playback: (mp3: Buffer) => Promise<void>
+  private readonly sttLag = new WeakMap<object, number>()
 
   constructor(private readonly o: ServiceOptions) {
     this.prefilter = new NamePrefilter(o.botName, o.botAliases)
@@ -106,6 +171,13 @@ export class MeetingService {
       throw new ServiceError(`unknown project "${input.project}"`, 400)
     }
     const greeting = await this.o.voice.phrase('greeting')
+    // Fillers must be instant when needed: make sure they are cached (paid once, ever).
+    this.o.voice
+      .warmupFillers()
+      .then((credits) => {
+        if (credits) this.o.log.info({ credits }, 'fillers synthesized')
+      })
+      .catch((err: unknown) => this.o.log.warn({ err }, 'filler warmup failed'))
     const bot = await this.o.recall.createBot({
       meetingUrl: input.meetingUrl,
       botName: this.o.botName,
@@ -137,7 +209,7 @@ export class MeetingService {
     if (session && this.o.voice) {
       // Say goodbye, but never let that block leaving.
       await session.meeting.idle().catch(() => {})
-      await this.speak(id, (v) => v.phrase('farewell')).catch(() => {})
+      await this.play(id, (v) => v.phrase('farewell')).catch(() => {})
     }
     await this.o.recall.leaveCall(id)
     this.endSession(id, 'leaving')
@@ -170,13 +242,29 @@ export class MeetingService {
       return
     }
     const p = evt.data.data.participant
-    const text = wordsToText(evt.data.data.words)
+    const words = evt.data.data.words
+    const text = wordsToText(words)
     if (!text) return
-    session.meeting.hear({
-      speaker: p.name?.trim() || `Participante ${p.id}`,
-      text,
-      timestamp: Date.now(),
-    })
+    const now = Date.now()
+    const endRel = words.at(-1)?.end_timestamp?.relative
+    const sttLagMs =
+      session.recordingStartedAt !== undefined && typeof endRel === 'number'
+        ? Math.max(0, now - (session.recordingStartedAt + endRel * 1000))
+        : undefined
+    const utterance = { speaker: p.name?.trim() || `Participante ${p.id}`, text, timestamp: now }
+    if (sttLagMs !== undefined) this.sttLag.set(utterance, sttLagMs)
+    // Content stays out of the logs: who, how much, and whether the name was heard.
+    this.o.log.info(
+      {
+        botId,
+        speaker: utterance.speaker,
+        words: words.length,
+        name: this.prefilter.match(text).matched,
+        sttLagMs,
+      },
+      'heard',
+    )
+    session.meeting.hear(utterance)
   }
 
   /** bot.* status webhook (already signature-verified). */
@@ -184,6 +272,10 @@ export class MeetingService {
     const id = evt.data.bot.id
     const code = statusCode(evt)
     if (!this.o.store.getMeeting(id)) return
+    if (code === 'in_call_recording') {
+      const s = this.ensureSession(id)
+      if (s && s.recordingStartedAt === undefined) s.recordingStartedAt = Date.now()
+    }
     const ended = ENDED_STATUSES.has(code)
     this.o.store.setStatus(id, code, ended)
     this.o.store.addEvent(id, 'status', { code, sub_code: evt.data.data?.sub_code ?? null })
@@ -207,50 +299,148 @@ export class MeetingService {
       botName: this.o.botName,
       prefilter: this.prefilter,
       classify: this.o.classify,
-      answer: (q, transcript) => this.o.answer(q, transcript, row.project),
+      ...(this.o.debounceMs ? { debounceMs: this.o.debounceMs } : {}),
+      ...(this.o.questionDebounceMs ? { questionDebounceMs: this.o.questionDebounceMs } : {}),
+      answer: (q, transcript, hooks) => this.o.answer(q, transcript, row.project, hooks),
       output: {
-        say: (text) => this.speak(id, (v) => v.speak(text), text),
+        say: (text, q) => this.sayAnswer(id, text, q),
         // Answer details and "queued" notices only go to the chat in "all" mode.
         chat: (md) =>
           this.o.chatMode === 'all'
             ? this.o.recall.sendChat(id, markdownToTeamsChat(md))
             : undefined,
-        ack: () => this.speak(id, (v) => v.phrase('ack'), undefined, false),
+        ack: (q) => this.startNarrator(id, q.id),
+        progress: (q, p) => this.sessions.get(id)?.narrators.get(q.id)?.progress(p.kind),
+        done: (q) => this.finishQuestion(id, q.id),
       },
       onEvent: (e) => this.record(id, e),
     })
-    const session = { id, project: row.project, meeting }
+    const session: Session = {
+      id,
+      project: row.project,
+      meeting,
+      timings: new Map(),
+      audio: new AudioQueue(
+        (audio) => this.o.recall.outputAudio(id, audio),
+        (audio) => this.playback(audio),
+      ),
+      narrators: new Map(),
+    }
     this.sessions.set(id, session)
     return session
   }
 
-  /**
-   * Plays TTS audio in the call. Without a voice, falls back to posting the text in the chat.
-   * `wait`: hold until playback ends, so the next answer never talks over this one.
-   */
-  private async speak(
+  /** Queues a clip in the call (played in order, never over another). No voice: nothing. */
+  private play(
     id: string,
     synth: (v: Voice) => Promise<{ audio: Buffer }>,
-    fallbackText?: string,
-    wait = true,
+    onSent?: () => void,
   ): Promise<void> {
+    const session = this.sessions.get(id)
+    if (!this.o.voice || !session) return Promise.resolve()
+    const audio = synth(this.o.voice).then((r) => r.audio)
+    return session.audio.enqueue(audio, onSent)
+  }
+
+  /** Acknowledges the question and keeps the silence filled until the answer starts. */
+  private startNarrator(id: string, qid: number): Promise<void> {
+    const session = this.sessions.get(id)
+    if (!session || !this.o.voice) return Promise.resolve()
+    const narrator = new WaitNarrator({
+      say: (text) =>
+        this.play(
+          id,
+          (v) => v.speak(text),
+          () => {
+            const t = session.timings.get(qid)
+            if (t && t.ackSentAt === undefined) t.ackSentAt = Date.now()
+          },
+        ),
+      isQuiet: () => session.audio.quiet,
+      ...(this.o.slowFillerMs ? { slowAfterMs: this.o.slowFillerMs } : {}),
+    })
+    session.narrators.set(qid, narrator)
+    return narrator.start()
+  }
+
+  /** One piece (sentence) of an answer. Without a voice it goes to the chat, if enabled. */
+  private sayAnswer(id: string, text: string, q?: Question): Promise<void> {
     if (!this.o.voice) {
-      if (fallbackText && this.o.chatMode !== 'off') await this.o.recall.sendChat(id, fallbackText)
-      return
+      return this.o.chatMode !== 'off' ? this.o.recall.sendChat(id, text) : Promise.resolve()
     }
-    const { audio } = await synth(this.o.voice)
-    await this.o.recall.outputAudio(id, audio)
-    if (wait) await this.playback(audio)
+    const session = this.sessions.get(id)
+    const t = q ? session?.timings.get(q.id) : undefined
+    if (q) session?.narrators.get(q.id)?.answerStarted()
+    const first = t !== undefined && t.firstTextAt === undefined
+    const started = Date.now()
+    if (t) {
+      t.sentences++
+      if (first) t.firstTextAt = started
+    }
+    let synthDone = started
+    return this.play(
+      id,
+      async (v) => {
+        const r = await v.speak(text)
+        synthDone = Date.now()
+        if (t && first) t.firstTtsMs = synthDone - started
+        return r
+      },
+      () => {
+        if (t && first) {
+          t.firstAudioAt = Date.now()
+          t.firstUploadMs = t.firstAudioAt - synthDone
+        }
+      },
+    )
+  }
+
+  /** Answer delivered: stop the fillers and record how long each step took. */
+  private finishQuestion(id: string, qid: number): void {
+    const session = this.sessions.get(id)
+    if (!session) return
+    session.narrators.get(qid)?.stop()
+    session.narrators.delete(qid)
+    const t = session.timings.get(qid)
+    session.timings.delete(qid)
+    if (!t) return
+    const agentStart = t.agentStartAt ?? t.gateDoneAt
+    const since = (from: number, to: number | undefined) => (to === undefined ? null : to - from)
+    const latency: LatencyBreakdown = {
+      id: qid,
+      sttLagMs: t.sttLagMs ?? null,
+      debounceMs: Math.max(0, t.gateDoneAt - t.gateMs - t.lastHeardAt),
+      gateMs: t.gateMs,
+      queueMs: Math.max(0, agentStart - t.gateDoneAt),
+      ackMs: since(t.lastHeardAt, t.ackSentAt),
+      firstTextMs: since(agentStart, t.firstTextAt),
+      agentMs: since(agentStart, t.agentEndAt),
+      ttsMs: t.firstTtsMs ?? null,
+      uploadMs: t.firstUploadMs ?? null,
+      totalMs: since(t.lastHeardAt, t.firstAudioAt),
+      sentences: t.sentences,
+    }
+    this.o.store.addEvent(id, 'latency', latency)
+    this.o.log.info({ botId: id, ...latency }, 'answer latency')
   }
 
   private endSession(id: string, status: string): void {
+    for (const n of this.sessions.get(id)?.narrators.values() ?? []) n.stop()
     this.o.store.setStatus(id, status, true)
     this.sessions.delete(id)
   }
 
   private record(id: string, e: MeetingEvent): void {
     switch (e.type) {
-      case 'question':
+      case 'question': {
+        const last = e.source.at(-1)
+        this.sessions.get(id)?.timings.set(e.question.id, {
+          lastHeardAt: last?.timestamp ?? e.question.at,
+          sttLagMs: last ? this.sttLag.get(last) : undefined,
+          gateMs: e.classification.latencyMs,
+          gateDoneAt: Date.now(),
+          sentences: 0,
+        })
         this.o.store.addEvent(id, 'question', {
           id: e.question.id,
           askedBy: e.question.askedBy,
@@ -260,6 +450,13 @@ export class MeetingService {
           gateUsd: e.classification.costUsd,
         })
         break
+      }
+      case 'answering': {
+        const s = this.sessions.get(id)
+        const t = s?.timings.get(e.question.id)
+        if (t) t.agentStartAt = Date.now()
+        break
+      }
       case 'skipped':
         if (e.reason === 'not-addressed') {
           this.o.store.addEvent(id, 'gate_rejected', {
@@ -269,6 +466,9 @@ export class MeetingService {
         }
         break
       case 'answered': {
+        const s = this.sessions.get(id)
+        const t = s?.timings.get(e.question.id)
+        if (t) t.agentEndAt = Date.now()
         const m = e.result.meta
         this.o.store.addEvent(id, 'answer', {
           id: e.question.id,

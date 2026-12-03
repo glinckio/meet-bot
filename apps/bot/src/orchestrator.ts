@@ -1,4 +1,5 @@
-import { type AgentResult, FALLBACK } from './agent/agent.js'
+import { type AgentProgress, type AgentResult, FALLBACK } from './agent/agent.js'
+import { unsaidRemainder } from './agent/stream.js'
 import type { Classifier, ClassifyResult } from './gate/classifier.js'
 import { type NamePrefilter, normalizeText } from './gate/prefilter.js'
 import { TranscriptBuffer, type Utterance } from './transcript/buffer.js'
@@ -32,8 +33,11 @@ export type MeetingEvent =
   | { type: 'error'; error: unknown }
 
 export interface MeetingOutput {
-  /** Speak in the meeting (TTS). */
-  say(text: string): Promise<void> | void
+  /**
+   * Speak in the meeting (TTS). Answers arrive sentence by sentence and are not awaited one by
+   * one: the output must play them in call order, never over each other.
+   */
+  say(text: string, question?: Question): Promise<void> | void
   /** Post markdown in the meeting chat. */
   chat(markdown: string): Promise<void> | void
   /**
@@ -41,23 +45,38 @@ export interface MeetingOutput {
    * was heard. Not awaited: it must never delay the answer.
    */
   ack?(question: Question): Promise<void> | void
+  /** The agent started a tool (to fill the silence with "checking the rules…"). */
+  progress?(question: Question, progress: AgentProgress): void
+  /** The answer for `question` is done (spoken or failed): stop any filler. */
+  done?(question: Question): void
+}
+
+export interface AnswerHooks {
+  onProgress(progress: AgentProgress): void
+  /** One whole sentence of the spoken answer, as soon as the agent writes it. */
+  onSpeech(sentence: string): void
 }
 
 export interface MeetingDeps {
   botName: string
   prefilter: NamePrefilter
   classify: Classifier
-  answer(question: Question, transcript: Utterance[]): Promise<AgentResult>
+  answer(question: Question, transcript: Utterance[], hooks: AnswerHooks): Promise<AgentResult>
   output: MeetingOutput
   onEvent?: (event: MeetingEvent) => void
   /** Silence from the same speaker before their words are considered a full utterance. */
   debounceMs?: number
+  /** Shorter wait when the last chunk already ends like a question ("…?"). */
+  questionDebounceMs?: number
   /** Lines of earlier context the classifier gets to resolve references. */
   contextLines?: number
   /** How much transcript the agent gets with each question. */
   answerContextMs?: number
   transcriptWindowMs?: number
 }
+
+export const DEFAULT_DEBOUNCE_MS = 900
+export const DEFAULT_QUESTION_DEBOUNCE_MS = 400
 
 interface Segment {
   speaker: string
@@ -107,7 +126,10 @@ export class Meeting {
     }
     seg.parts.push(u)
     clearTimeout(seg.timer)
-    seg.timer = setTimeout(() => this.finalize(u.speaker), this.deps.debounceMs ?? 1500)
+    const wait = /\?\s*$/.test(u.text)
+      ? (this.deps.questionDebounceMs ?? DEFAULT_QUESTION_DEBOUNCE_MS)
+      : (this.deps.debounceMs ?? DEFAULT_DEBOUNCE_MS)
+    seg.timer = setTimeout(() => this.finalize(u.speaker), wait)
   }
 
   /** Close every open segment now (end of meeting, or tests). */
@@ -216,31 +238,54 @@ export class Meeting {
 
   private async handle(question: Question): Promise<void> {
     this.emit({ type: 'answering', question })
-    if (this.deps.output.ack) {
+    const { output } = this.deps
+    const quietly = (fn: () => unknown) => {
       Promise.resolve()
-        .then(() => this.deps.output.ack?.(question))
+        .then(fn)
         .catch((error: unknown) => this.emit({ type: 'error', error }))
     }
+    if (output.ack) quietly(() => output.ack?.(question))
+
+    // Sentences are handed to the output as they come; it plays them in order.
+    const speaking: Promise<unknown>[] = []
+    let streamed = ''
+    const say = (text: string) => {
+      streamed += (streamed ? ' ' : '') + text
+      speaking.push(
+        Promise.resolve()
+          .then(() => output.say(text, question))
+          .catch((error: unknown) => this.emit({ type: 'error', error })),
+      )
+    }
+
     const context = this.transcript.recent(this.deps.answerContextMs ?? 2 * 60_000)
     let result: AgentResult
     try {
-      result = await this.deps.answer(question, context)
+      result = await this.deps.answer(question, context, {
+        onProgress: (p) => quietly(() => output.progress?.(question, p)),
+        onSpeech: say,
+      })
     } catch (error) {
       // The agent should never throw, but one bad question must not stall the queue.
       this.emit({ type: 'error', error })
-      await this.deps.output.say(FALLBACK.error)
+      if (!streamed) say(FALLBACK.error)
+      await Promise.all(speaking)
+      output.done?.(question)
       return
     }
     this.emit({ type: 'answered', question, result })
 
     const { spoken, chat } = result.answer
-    await this.deps.output.say(spoken)
+    const rest = unsaidRemainder(spoken, streamed)
+    if (rest) say(rest)
+    await Promise.all(speaking)
+    output.done?.(question)
     this.transcript.add({
       speaker: this.deps.botName,
-      text: spoken,
+      text: streamed || spoken,
       timestamp: Date.now(),
       isBot: true,
     })
-    if (chat) await this.deps.output.chat(`**${question.askedBy}:** ${question.text}\n\n${chat}`)
+    if (chat) await output.chat(`**${question.askedBy}:** ${question.text}\n\n${chat}`)
   }
 }

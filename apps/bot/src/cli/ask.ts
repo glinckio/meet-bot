@@ -38,6 +38,8 @@ if (!config.ANTHROPIC_API_KEY) {
 const project = values.project ?? config.DEFAULT_PROJECT
 const kb = await loadKnowledge(resolve(config.KNOWLEDGE_DIR))
 
+const t0 = Date.now()
+const at = () => `+${((Date.now() - t0) / 1000).toFixed(1)}s`
 const result = await askAgent(
   { question, askedBy: values.as },
   {
@@ -45,6 +47,9 @@ const result = await askAgent(
     kb,
     project,
     deep: values.deep ?? false,
+    // Show what would be spoken, and when, while the agent is still working.
+    onProgress: (p) => process.stderr.write(`${at()} ⏳ ${p.tool}\n`),
+    onSpeech: (s) => process.stderr.write(`${at()} 🔊 ${s}\n`),
     ...(values.verbose
       ? { onMessage: (m) => process.stderr.write(`${JSON.stringify(m).slice(0, 300)}\n`) }
       : {}),

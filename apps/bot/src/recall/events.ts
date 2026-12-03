@@ -5,7 +5,13 @@ export const transcriptEventSchema = z.object({
   event: z.literal('transcript.data'),
   data: z.object({
     data: z.object({
-      words: z.array(z.object({ text: z.string() })),
+      words: z.array(
+        z.object({
+          text: z.string(),
+          // Seconds since the recording started (used to measure STT lag).
+          end_timestamp: z.object({ relative: z.number() }).nullish(),
+        }),
+      ),
       participant: z.object({
         id: z.union([z.number(), z.string()]),
         name: z.string().nullish(),

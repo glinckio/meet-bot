@@ -5,7 +5,7 @@ export const answerSchema = z.object({
     .string()
     .min(1)
     .describe(
-      'Resposta falada em pt-BR: no máximo 3 frases curtas, sem código, sem markdown, sem caminhos de arquivo; números, valores e siglas escritos por extenso como se fala.',
+      'Resposta falada em pt-BR, tom de conversa: a primeira frase já responde; no máximo 3 frases curtas; sem IDs de regra, código, markdown ou caminhos; números e valores por extenso como se fala.',
     ),
   chat: z
     .string()
